@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-audit:
+    name: Rust tests, clippy & zero-OpenSSL audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Audit zero openssl-sys / native-tls in dependency graph
+        run: |
+          set -euo pipefail
+          if cargo tree | grep -iE 'openssl-sys|openssl-src|native-tls'; then
+            echo "ERROR: OpenSSL / native-tls dependency detected in kira-cdp!" >&2
+            exit 1
+          fi
+          echo "Verified: zero openssl-sys/native-tls in cargo tree."
+      - name: Run cargo test
+        run: cargo test --all-targets
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run gitleaks
+        run: |
+          set -euo pipefail
+          version="8.30.1"
+          asset="gitleaks_${version}_linux_x64.tar.gz"
+          sum="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL -o "$work/$asset" "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}"
+          echo "${sum}  $work/$asset" | shasum -a 256 -c -
+          tar -xzf "$work/$asset" -C "$work" gitleaks
+          "$work/gitleaks" git -v --redact --no-banner --config .gitleaks.toml .
