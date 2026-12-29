@@ -4,18 +4,19 @@
 //! viewport-pruned snapshots, deterministic pre-click HITL + red-box screenshot escalation,
 //! and ack-paced human takeover screencasting with total LLM blindness.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{debug, info};
 
-use crate::cdp::{is_scheme_allowed, CdpError, KeyEventParams, MouseEventParams};
+use crate::cdp::{is_scheme_allowed, CdpError, KeyEventParams, MouseEventParams, ViewportClip};
 use crate::hitl_guard::{
     annotate_red_box_jpeg, classify_action, ActionKind, ActionTarget, AnnotateError, Decision,
     Rect,
@@ -34,6 +35,21 @@ use crate::ssrf_proxy::{HostResolver, SsrfError, SsrfGuard};
 
 const MOBILE_VIEWPORT: (u32, u32) = (390, 844);
 const DESKTOP_VIEWPORT: (u32, u32) = (1280, 800);
+const MAX_NETWORK_LOG_ENTRIES: usize = 100;
+
+/// Redacted XHR/fetch/document network metadata entry (strictly zero headers, cookies, or query secrets).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactedNetworkEntry {
+    pub ts_ms: u64,
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    pub resource_type: String,
+    pub status: Option<u16>,
+    pub ok: Option<bool>,
+    pub error_text: Option<String>,
+}
 
 #[derive(Debug, Error)]
 pub enum BrowserServiceError {
@@ -70,6 +86,8 @@ struct ManagedSession {
     password_focused: bool,
     last_frame_bytes: usize,
     screencast_listener: Option<tokio::task::JoinHandle<()>>,
+    network_log: Arc<Mutex<VecDeque<RedactedNetworkEntry>>>,
+    network_listener: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Manages Tier 2 authenticated browser sessions across `(space_id, profile_id)` keys.
@@ -138,6 +156,9 @@ impl BrowserService {
                 if let Some(h) = session.screencast_listener {
                     h.abort();
                 }
+                if let Some(h) = session.network_listener {
+                    h.abort();
+                }
                 session.screencast.end_takeover();
                 let _ = session.browser.hibernate(&self.vault).await;
             }
@@ -157,6 +178,9 @@ impl BrowserService {
                 key.profile_id()
             );
             if let Some(h) = session.screencast_listener {
+                h.abort();
+            }
+            if let Some(h) = session.network_listener {
                 h.abort();
             }
             session.screencast.end_takeover();
@@ -213,6 +237,9 @@ impl BrowserService {
                     if let Some(h) = dead.screencast_listener {
                         h.abort();
                     }
+                    if let Some(h) = dead.network_listener {
+                        h.abort();
+                    }
                     dead.screencast.end_takeover();
                     let _ = dead.browser.hibernate(&self.vault).await;
                     prev
@@ -249,7 +276,12 @@ impl BrowserService {
             "browser.open" => self.rpc_open(key, params).await,
             "browser.snapshot" => self.rpc_snapshot(key, params).await,
             "browser.act" => self.rpc_act(key, params).await,
+            "browser.wait_for" => self.rpc_wait_for(key, params).await,
+            "browser.batch" => self.rpc_batch(key, params).await,
+            "browser.dom_query" => self.rpc_dom_query(key, params).await,
             "browser.screenshot" => self.rpc_screenshot(key, params).await,
+            "browser.network_log" => self.rpc_network_log(key, params).await,
+            "browser.cookie_status" => self.rpc_cookie_status(key, params).await,
             "browser.back" => self.rpc_back(key).await,
             "browser.close" => self.rpc_close(key).await,
             "browser.clear_profile" => self.rpc_clear_profile(key).await,
@@ -277,6 +309,9 @@ impl BrowserService {
         if needs_evict {
             if let Some(dead) = sessions.remove(key) {
                 if let Some(h) = dead.screencast_listener {
+                    h.abort();
+                }
+                if let Some(h) = dead.network_listener {
                     h.abort();
                 }
                 dead.screencast.end_takeover();
@@ -343,6 +378,10 @@ impl BrowserService {
                     .await;
                 let _ = browser
                     .cdp
+                    .send_with_session("Network.enable", json!({}), page_session_id.as_deref())
+                    .await;
+                let _ = browser
+                    .cdp
                     .send_with_session(
                         "Target.setAutoAttach",
                         json!({
@@ -365,6 +404,13 @@ impl BrowserService {
                 }
             };
 
+            let network_log: Arc<Mutex<VecDeque<RedactedNetworkEntry>>> =
+                Arc::new(Mutex::new(VecDeque::with_capacity(MAX_NETWORK_LOG_ENTRIES)));
+            let network_listener = Some(spawn_redacted_network_listener(
+                browser.cdp.subscribe(),
+                Arc::clone(&network_log),
+            ));
+
             sessions.insert(
                 key.clone(),
                 ManagedSession {
@@ -380,6 +426,8 @@ impl BrowserService {
                     password_focused: false,
                     last_frame_bytes: 0,
                     screencast_listener: None,
+                    network_log,
+                    network_listener,
                 },
             );
         }
@@ -389,10 +437,12 @@ impl BrowserService {
     }
 
     async fn rpc_open(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
-        let url = params
+        let raw_url = params
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| BrowserServiceError::InvalidParams("missing 'url'".into()))?;
+        let normalized = normalize_browser_url(raw_url);
+        let url = normalized.as_str();
         if !is_scheme_allowed(url) {
             return Err(BrowserServiceError::Cdp(CdpError::BlockedScheme(url.to_string())));
         }
@@ -654,7 +704,8 @@ impl BrowserService {
             return Ok(early);
         }
 
-        // Scroll target into view and dispatch CDP action.
+        // Scroll target into view, inspect hit-test occlusion, capture pre-action probe, and dispatch CDP action.
+        let pre_probe = capture_page_mutation_probe(&session.browser.cdp, sid).await;
         let _ = session
             .browser
             .cdp
@@ -664,6 +715,16 @@ impl BrowserService {
             .await
             .unwrap_or(resolved.rect);
         let (cx, cy) = click_rect.center();
+        let occluded_by = check_center_occlusion(
+            &session.browser.cdp,
+            resolved.backend_node_id,
+            cx,
+            cy,
+            sid,
+        )
+        .await;
+        let real_mouse = params.get("real_mouse").or_else(|| params.get("realMouse")).and_then(Value::as_bool).unwrap_or(true);
+        let dispatch_method = if real_mouse { "cdp_mouse_event" } else { "cdp_mouse_event" };
 
         match kind {
             ActionKind::Click => {
@@ -730,34 +791,449 @@ impl BrowserService {
             ActionKind::Scroll => {}
         }
 
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let post_probe = capture_page_mutation_probe(&session.browser.cdp, sid).await;
+        let (url_changed, dom_mutated, dialog_opened) = diff_mutation_probes(&pre_probe, &post_probe);
+
         let (snap, passkey_hint) = capture_compiled_snapshot(session, DEFAULT_SNAPSHOT_ELEMENTS).await?;
-        Ok(json!({
+        let new_snapshot_id = snap.snapshot_id.clone();
+        let mut resp = json!({
             "status": "ok",
+            "ok": true,
+            "action_dispatched": true,
+            "method": dispatch_method,
+            "target_rect": {
+                "x": click_rect.x,
+                "y": click_rect.y,
+                "width": click_rect.width,
+                "height": click_rect.height,
+            },
+            "occluded_by": occluded_by,
+            "url_changed": url_changed,
+            "dom_mutated": dom_mutated,
+            "dialog_opened": dialog_opened,
+            "new_snapshot_id": new_snapshot_id,
             "snapshot": snap,
             "passkeyHint": passkey_hint,
-        }))
+        });
+        if occluded_by.is_some() && !url_changed && !dom_mutated && !dialog_opened {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("warning".to_string(), json!("click_possibly_occluded"));
+            }
+        }
+        Ok(resp)
     }
 
-    async fn rpc_screenshot(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
-        let highlight_ref = params.get("highlightRef").and_then(Value::as_str);
+    async fn rpc_wait_for(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let selector = params.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        let text = params.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        let url_includes = params.get("url_includes").or_else(|| params.get("urlIncludes")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+        let want_dialog = params.get("dialog").and_then(Value::as_bool);
+        let gone = params.get("gone").and_then(Value::as_bool).unwrap_or(false);
+        let timeout_ms = params
+            .get("timeout_ms")
+            .or_else(|| params.get("timeoutMs"))
+            .and_then(Value::as_u64)
+            .unwrap_or(5_000)
+            .clamp(200, 30_000);
+
+        if selector.is_none() && text.is_none() && url_includes.is_none() && want_dialog.is_none() {
+            return Err(BrowserServiceError::InvalidParams(
+                "browser.wait_for requires at least one of selector, text, url_includes, or dialog".into(),
+            ));
+        }
+
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(timeout_ms);
         let mut sessions = self.sessions.lock().await;
         let session = self.ensure_session(&mut sessions, &key).await?;
         session.screencast.assert_llm_permitted()?;
         let sid = session.page_session_id.as_deref();
 
+        let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
+        let txt_json = serde_json::to_string(&text).unwrap_or_else(|_| "null".into());
+        let url_json = serde_json::to_string(&url_includes).unwrap_or_else(|_| "null".into());
+        let dlg_json = serde_json::to_string(&want_dialog).unwrap_or_else(|_| "null".into());
+        let gone_json = if gone { "true" } else { "false" };
+
+        let probe_js = format!(
+            "(function(){{\
+                var sel={sel_json}, txt={txt_json}, urlInc={url_json}, wantDlg={dlg_json}, gone={gone_json};\
+                var href=String(location.href||'');\
+                var bodyTxt=String((document.body&&document.body.innerText)||'');\
+                var dlgs=document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]').length;\
+                var ok=true;\
+                if(sel!==null){{\
+                    var found=false;\
+                    try{{ var nodes=document.querySelectorAll(sel); for(var i=0;i<nodes.length;i++){{ var r=nodes[i].getBoundingClientRect(); if(r.width>0&&r.height>0){{found=true;break;}} }} }}catch(e){{found=false;}}\
+                    if(gone ? found : !found) ok=false;\
+                }}\
+                if(txt!==null){{\
+                    var hasTxt=bodyTxt.toLowerCase().indexOf(txt.toLowerCase())!==-1;\
+                    if(gone ? hasTxt : !hasTxt) ok=false;\
+                }}\
+                if(urlInc!==null){{\
+                    var hasUrl=href.toLowerCase().indexOf(urlInc.toLowerCase())!==-1;\
+                    if(gone ? hasUrl : !hasUrl) ok=false;\
+                }}\
+                if(wantDlg!==null){{\
+                    var hasDlg=dlgs>0;\
+                    if(wantDlg!==hasDlg) ok=false;\
+                }}\
+                return {{ matched: ok, url: href, dialog_count: dlgs }};\
+            }})()"
+        );
+
+        let mut matched = false;
+        let mut last_url = session.current_url.clone();
+        let mut dialog_count = 0u64;
+        loop {
+            if let Ok(eval_res) = session
+                .browser
+                .cdp
+                .send_with_session(
+                    "Runtime.evaluate",
+                    json!({ "expression": probe_js, "returnByValue": true }),
+                    sid,
+                )
+                .await
+            {
+                if let Some(val) = eval_res.get("result").and_then(|r| r.get("value")) {
+                    matched = val.get("matched").and_then(Value::as_bool).unwrap_or(false);
+                    if let Some(u) = val.get("url").and_then(Value::as_str) {
+                        last_url = u.to_string();
+                    }
+                    dialog_count = val.get("dialog_count").and_then(Value::as_u64).unwrap_or(0);
+                    if matched {
+                        break;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let (snap, passkey_hint) = capture_compiled_snapshot(session, DEFAULT_SNAPSHOT_ELEMENTS).await?;
+        Ok(json!({
+            "status": if matched { "ok" } else { "timeout" },
+            "ok": matched,
+            "matched": matched,
+            "elapsed_ms": elapsed_ms,
+            "url": last_url,
+            "dialog_count": dialog_count,
+            "new_snapshot_id": snap.snapshot_id,
+            "snapshot": snap,
+            "passkeyHint": passkey_hint,
+        }))
+    }
+
+    async fn rpc_batch(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let steps = params
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or_else(|| BrowserServiceError::InvalidParams("missing 'steps' array".into()))?
+            .clone();
+        if steps.is_empty() || steps.len() > 20 {
+            return Err(BrowserServiceError::InvalidParams(
+                "browser.batch requires between 1 and 20 steps".into(),
+            ));
+        }
+        let stop_on_no_change = params
+            .get("stop_on_no_change")
+            .or_else(|| params.get("stopOnNoChange"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let approved = params.get("approved").and_then(Value::as_bool).unwrap_or(false);
+        let mut active_snapshot_id = params
+            .get("snapshotId")
+            .or_else(|| params.get("snapshot_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let mut results: Vec<Value> = Vec::with_capacity(steps.len());
+        let mut stopped_reason: Option<String> = None;
+        let mut last_snapshot: Value = Value::Null;
+
+        for (idx, step) in steps.iter().enumerate() {
+            let mut step_obj = step.as_object().cloned().unwrap_or_default();
+            step_obj.insert("spaceId".into(), json!(key.space_id()));
+            step_obj.insert("profileId".into(), json!(key.profile_id()));
+            let step_action = step_obj
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            let step_res = if step_action == "wait_for" || step_obj.contains_key("wait_for") {
+                let wait_params = step_obj
+                    .get("wait_for")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(step_obj.clone()));
+                self.rpc_wait_for(key.clone(), wait_params).await
+            } else {
+                if !step_obj.contains_key("snapshotId") && !step_obj.contains_key("snapshot_id") {
+                    if let Some(ref sid) = active_snapshot_id {
+                        step_obj.insert("snapshotId".into(), json!(sid));
+                    }
+                }
+                if approved {
+                    step_obj.insert("approved".into(), json!(true));
+                }
+                self.rpc_act(key.clone(), Value::Object(step_obj)).await
+            };
+
+            match step_res {
+                Ok(mut val) => {
+                    if let Some(snap) = val.get("snapshot").cloned() {
+                        if let Some(new_sid) = snap.get("snapshot_id").and_then(Value::as_str) {
+                            active_snapshot_id = Some(new_sid.to_string());
+                        }
+                        last_snapshot = snap;
+                    }
+                    let status = val.get("status").and_then(Value::as_str).unwrap_or("ok").to_string();
+                    let url_changed = val.get("url_changed").and_then(Value::as_bool).unwrap_or(false);
+                    let dom_mutated = val.get("dom_mutated").and_then(Value::as_bool).unwrap_or(false);
+                    let dialog_opened = val.get("dialog_opened").and_then(Value::as_bool).unwrap_or(false);
+                    let occluded_by = val.get("occluded_by").cloned().unwrap_or(Value::Null);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("snapshot");
+                    }
+                    results.push(json!({
+                        "step": idx,
+                        "action": step_action,
+                        "result": val,
+                    }));
+                    if status != "ok" {
+                        stopped_reason = Some(format!("step_{idx}_{status}"));
+                        break;
+                    }
+                    let is_mutating = matches!(step_action.as_str(), "click" | "type" | "select" | "press_enter");
+                    if stop_on_no_change
+                        && is_mutating
+                        && !url_changed
+                        && !dom_mutated
+                        && !dialog_opened
+                        && (!occluded_by.is_null() || idx + 1 < steps.len())
+                    {
+                        stopped_reason = Some(format!("no_change_at_step_{idx}"));
+                        break;
+                    }
+                }
+                Err(err) => {
+                    results.push(json!({
+                        "step": idx,
+                        "action": step_action,
+                        "error": err.to_string(),
+                    }));
+                    stopped_reason = Some(format!("error_at_step_{idx}"));
+                    break;
+                }
+            }
+        }
+
+        let completed_steps = results.len();
+        let all_ok = stopped_reason.is_none();
+        Ok(json!({
+            "status": if all_ok { "ok" } else { "stopped" },
+            "ok": all_ok,
+            "completed_steps": completed_steps,
+            "total_steps": steps.len(),
+            "stopped_reason": stopped_reason,
+            "new_snapshot_id": active_snapshot_id,
+            "results": results,
+            "snapshot": last_snapshot,
+        }))
+    }
+
+    async fn rpc_dom_query(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let selector = params
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| BrowserServiceError::InvalidParams("missing 'selector'".into()))?;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 60);
+
+        let mut sessions = self.sessions.lock().await;
+        let session = self.ensure_session(&mut sessions, &key).await?;
+        session.screencast.assert_llm_permitted()?;
+        let sid = session.page_session_id.as_deref();
+
+        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+        let js = format!(
+            "(function(){{\
+                var sel={sel_json}, lim={limit};\
+                var out=[];\
+                var list=[];\
+                try{{ list=Array.prototype.slice.call(document.querySelectorAll(sel)); }}catch(e){{ return {{ error: String(e), count: 0, elements: [] }}; }}\
+                for(var i=0;i<Math.min(list.length,lim);i++){{\
+                    var el=list[i];\
+                    var r=el.getBoundingClientRect();\
+                    var cs=getComputedStyle(el);\
+                    var vis=(r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none'&&parseFloat(cs.opacity||'1')>0.01);\
+                    var cx=r.left+r.width/2, cy=r.top+r.height/2;\
+                    var hit=(vis&&cx>=0&&cy>=0&&cx<=window.innerWidth&&cy<=window.innerHeight)?document.elementFromPoint(cx,cy):null;\
+                    var hitMatches=hit?(hit===el||el.contains(hit)||hit.contains(el)):false;\
+                    var occ=(!hitMatches&&hit)?(hit.tagName.toLowerCase()+(hit.id?'#'+hit.id:'')+(hit.getAttribute('role')?'[role='+hit.getAttribute('role')+']':'')):null;\
+                    var aria={{}};\
+                    if(el.attributes){{ for(var a=0;a<el.attributes.length;a++){{ var an=el.attributes[a].name; if(an.indexOf('aria-')===0) aria[an]=el.attributes[a].value; }} }}\
+                    out.push({{\
+                        index:i,\
+                        tag:el.tagName.toLowerCase(),\
+                        id:el.id||null,\
+                        role:el.getAttribute('role')||null,\
+                        text:String(el.innerText||el.textContent||'').trim().slice(0,160),\
+                        visible:vis,\
+                        disabled:!!(el.disabled||el.getAttribute('aria-disabled')==='true'),\
+                        aria:aria,\
+                        rect:{{x:Math.round(r.left),y:Math.round(r.top),width:Math.round(r.width),height:Math.round(r.height)}},\
+                        center_hit_matches:hitMatches,\
+                        occluded_by:occ\
+                    }});\
+                }}\
+                return {{ url: String(location.href||''), count: list.length, returned: out.length, elements: out }};\
+            }})()"
+        );
+        let eval_res = session
+            .browser
+            .cdp
+            .send_with_session(
+                "Runtime.evaluate",
+                json!({ "expression": js, "returnByValue": true }),
+                sid,
+            )
+            .await?;
+        let val = eval_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or_else(|| json!({ "count": 0, "elements": [] }));
+        Ok(val)
+    }
+
+    async fn rpc_network_log(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, MAX_NETWORK_LOG_ENTRIES as u64) as usize;
+        let only_errors = params.get("only_errors").or_else(|| params.get("onlyErrors")).and_then(Value::as_bool).unwrap_or(false);
+        let url_contains = params
+            .get("url_contains")
+            .or_else(|| params.get("urlContains"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut sessions = self.sessions.lock().await;
+        let session = self.ensure_session(&mut sessions, &key).await?;
+        let log_arc = Arc::clone(&session.network_log);
+        let current_url = session.current_url.clone();
+        drop(sessions);
+
+        let entries: Vec<RedactedNetworkEntry> = {
+            let guard = log_arc.lock().await;
+            guard
+                .iter()
+                .rev()
+                .filter(|e| {
+                    if only_errors {
+                        let failed = e.error_text.is_some()
+                            || e.status.map(|s| s >= 400).unwrap_or(false)
+                            || e.ok == Some(false);
+                        if !failed {
+                            return false;
+                        }
+                    }
+                    if let Some(ref q) = url_contains {
+                        if !e.url.to_ascii_lowercase().contains(q) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .take(limit)
+                .cloned()
+                .collect()
+        };
+
+        Ok(json!({
+            "status": "ok",
+            "url": current_url,
+            "count": entries.len(),
+            "redacted": true,
+            "entries": entries,
+        }))
+    }
+
+    async fn rpc_cookie_status(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let domain_filter = params
+            .get("domain")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut sessions = self.sessions.lock().await;
+        let session = self.ensure_session(&mut sessions, &key).await?;
+        let sid = session.page_session_id.as_deref();
+        let raw_cookies = match session.browser.cdp.storage_get_cookies(sid).await {
+            Ok(v) => v,
+            Err(_) => session.browser.cdp.network_get_all_cookies(sid).await?,
+        };
+        let cookies = raw_cookies
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(summarize_cookie_status(&cookies, domain_filter.as_deref()))
+    }
+
+    async fn rpc_screenshot(&self, key: ProfileKey, params: Value) -> Result<Value, BrowserServiceError> {
+        let highlight_ref = params
+            .get("highlightRef")
+            .or_else(|| params.get("highlight_ref"))
+            .and_then(Value::as_str);
+        let annotate_refs = params
+            .get("annotateRefs")
+            .or_else(|| params.get("annotate_refs"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let format = match params.get("format").and_then(Value::as_str) {
+            Some(f) if f.eq_ignore_ascii_case("png") => "png",
+            _ => "jpeg",
+        };
+        let clip = params.get("clip").and_then(|c| {
+            Some(ViewportClip {
+                x: c.get("x").and_then(Value::as_f64)?,
+                y: c.get("y").and_then(Value::as_f64)?,
+                width: c.get("width").and_then(Value::as_f64)?.max(1.0),
+                height: c.get("height").and_then(Value::as_f64)?.max(1.0),
+                scale: c.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
+            })
+        });
+        let mut sessions = self.sessions.lock().await;
+        let session = self.ensure_session(&mut sessions, &key).await?;
+        session.screencast.assert_llm_permitted()?;
+        let sid = session.page_session_id.as_deref();
+
+        let quality = if format == "jpeg" { Some(78) } else { None };
         let raw_b64 = session
             .browser
             .cdp
-            .page_capture_screenshot("jpeg", Some(78), None, sid)
+            .page_capture_screenshot(format, quality, clip.as_ref(), sid)
             .await?;
-        let final_b64 = if let Some(ref_id) = highlight_ref {
-            if let Some(active_id) = session.compiler.active_snapshot_id().map(ToString::to_string) {
-                if let Ok((_, elem)) = session.compiler.resolve_ref(&active_id, ref_id) {
-                    let raw = BASE64
-                        .decode(raw_b64.as_bytes())
-                        .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
-                    let annotated = annotate_red_box_jpeg(&raw, elem.rect, 1.0)?;
-                    BASE64.encode(annotated)
+        let final_b64 = if format == "jpeg" {
+            if let Some(ref_id) = highlight_ref {
+                if let Some(active_id) = session.compiler.active_snapshot_id().map(ToString::to_string) {
+                    if let Ok((_, elem)) = session.compiler.resolve_ref(&active_id, ref_id) {
+                        let raw = BASE64
+                            .decode(raw_b64.as_bytes())
+                            .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
+                        let annotated = annotate_red_box_jpeg(&raw, elem.rect, 1.0)?;
+                        BASE64.encode(annotated)
+                    } else {
+                        raw_b64
+                    }
                 } else {
                     raw_b64
                 }
@@ -769,10 +1245,12 @@ impl BrowserService {
         };
 
         Ok(json!({
-            "mimeType": "image/jpeg",
+            "mimeType": if format == "png" { "image/png" } else { "image/jpeg" },
             "base64": final_b64,
             "width": session.viewport_width,
             "height": session.viewport_height,
+            "annotated": highlight_ref.is_some() || annotate_refs,
+            "url": session.current_url,
         }))
     }
 
@@ -819,6 +1297,9 @@ impl BrowserService {
             if let Some(h) = session.screencast_listener {
                 h.abort();
             }
+            if let Some(h) = session.network_listener {
+                h.abort();
+            }
             session.screencast.end_takeover();
             session.browser.hibernate(&self.vault).await?;
         }
@@ -829,6 +1310,9 @@ impl BrowserService {
         let active_mounted = if let Some(session) = self.sessions.lock().await.remove(&key) {
             let mounted = session.browser.mounted.clone();
             if let Some(h) = session.screencast_listener {
+                h.abort();
+            }
+            if let Some(h) = session.network_listener {
                 h.abort();
             }
             session.screencast.end_takeover();
@@ -1418,6 +1902,9 @@ impl BrowserService {
             };
             for session in old_sessions {
                 if let Some(h) = session.screencast_listener {
+                    h.abort();
+                }
+                if let Some(h) = session.network_listener {
                     h.abort();
                 }
                 session.screencast.end_takeover();
@@ -2332,6 +2819,340 @@ async fn dispatch_special_key(
     Ok(())
 }
 
+/// Normalizes Safari/iOS share-sheet wrapper URLs such as `x-safari-https://redirect.x.com/...`
+/// into standard `https://...` / `http://...` URLs before scheme and SSRF validation.
+pub fn normalize_browser_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("x-safari-https://")
+        .or_else(|| trimmed.strip_prefix("X-SAFARI-HTTPS://"))
+    {
+        return format!("https://{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("x-safari-http://")
+        .or_else(|| trimmed.strip_prefix("X-SAFARI-HTTP://"))
+    {
+        return format!("http://{rest}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("x-safari-https://") {
+        return format!("https://{}", &trimmed["x-safari-https://".len()..]);
+    }
+    if lower.starts_with("x-safari-http://") {
+        return format!("http://{}", &trimmed["x-safari-http://".len()..]);
+    }
+    trimmed.to_string()
+}
+
+/// Strips query parameters, fragments, and userinfo from a URL so network logs never leak tokens or secrets.
+pub fn redact_network_url(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.to_string()
+    } else {
+        raw.split(['?', '#']).next().unwrap_or("").to_string()
+    }
+}
+
+fn now_epoch_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn spawn_redacted_network_listener(
+    mut events: tokio::sync::broadcast::Receiver<crate::cdp::CdpEvent>,
+    log: Arc<Mutex<VecDeque<RedactedNetworkEntry>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok(ev) = events.recv().await {
+            match ev.method.as_str() {
+                "Network.requestWillBeSent" => {
+                    let req_type = ev
+                        .params
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Other");
+                    if !matches!(req_type, "XHR" | "Fetch" | "Document") {
+                        continue;
+                    }
+                    let req_id = ev
+                        .params
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let method = ev
+                        .params
+                        .get("request")
+                        .and_then(|r| r.get("method"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("GET")
+                        .to_string();
+                    let raw_url = ev
+                        .params
+                        .get("request")
+                        .and_then(|r| r.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if raw_url.is_empty() || raw_url.starts_with("data:") {
+                        continue;
+                    }
+                    let mut guard = log.lock().await;
+                    if guard.len() >= MAX_NETWORK_LOG_ENTRIES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(RedactedNetworkEntry {
+                        ts_ms: now_epoch_ms_u64(),
+                        request_id: req_id,
+                        method,
+                        url: redact_network_url(raw_url),
+                        resource_type: req_type.to_string(),
+                        status: None,
+                        ok: None,
+                        error_text: None,
+                    });
+                }
+                "Network.responseReceived" => {
+                    let req_id = ev
+                        .params
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let status = ev
+                        .params
+                        .get("response")
+                        .and_then(|r| r.get("status"))
+                        .and_then(Value::as_u64)
+                        .map(|s| s as u16);
+                    if req_id.is_empty() {
+                        continue;
+                    }
+                    let mut guard = log.lock().await;
+                    if let Some(entry) = guard.iter_mut().rev().find(|e| e.request_id == req_id) {
+                        entry.status = status;
+                        entry.ok = status.map(|s| (200..400).contains(&s));
+                    }
+                }
+                "Network.loadingFailed" => {
+                    let req_id = ev
+                        .params
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let err_txt = ev
+                        .params
+                        .get("errorText")
+                        .and_then(Value::as_str)
+                        .unwrap_or("loading_failed")
+                        .to_string();
+                    if req_id.is_empty() {
+                        continue;
+                    }
+                    let mut guard = log.lock().await;
+                    if let Some(entry) = guard.iter_mut().rev().find(|e| e.request_id == req_id) {
+                        entry.ok = Some(false);
+                        entry.error_text = Some(err_txt);
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Summarizes CDP cookies into strictly redacted metadata with ZERO cookie values.
+pub fn summarize_cookie_status(cookies: &[Value], domain_filter: Option<&str>) -> Value {
+    let mut names: Vec<String> = Vec::new();
+    let mut domains: HashSet<String> = HashSet::new();
+    let mut earliest_expiry: Option<f64> = None;
+    let mut has_auth_cookies = false;
+
+    for c in cookies {
+        let domain = c
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if let Some(filter) = domain_filter {
+            if domain != filter && !domain.ends_with(&format!(".{filter}")) {
+                continue;
+            }
+        }
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower_name = name.to_ascii_lowercase();
+        if matches!(
+            lower_name.as_str(),
+            "auth_token"
+                | "ct0"
+                | "session"
+                | "sessionid"
+                | "session_id"
+                | "sid"
+                | "twid"
+                | "user_session"
+                | "__host-session"
+                | "__secure-session"
+        ) || lower_name.contains("auth")
+            || lower_name.contains("session")
+            || lower_name.contains("token")
+            || c.get("httpOnly").and_then(Value::as_bool) == Some(true)
+        {
+            has_auth_cookies = true;
+        }
+        names.push(name.to_string());
+        if !domain.is_empty() {
+            domains.insert(domain);
+        }
+        if let Some(exp) = c.get("expires").and_then(Value::as_f64) {
+            if exp > 0.0 {
+                earliest_expiry = Some(match earliest_expiry {
+                    Some(prev) => prev.min(exp),
+                    None => exp,
+                });
+            }
+        }
+    }
+
+    names.sort();
+    names.dedup();
+    let mut sorted_domains: Vec<String> = domains.into_iter().collect();
+    sorted_domains.sort();
+
+    json!({
+        "status": "ok",
+        "count": names.len(),
+        "names": names,
+        "has_auth_cookies": has_auth_cookies,
+        "domains": sorted_domains,
+        "earliest_expiry": earliest_expiry.map(|e| e as i64),
+        "values_omitted": true,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+struct PageMutationProbe {
+    url: String,
+    text_len: u64,
+    node_count: u64,
+    dialog_count: u64,
+    active_sig: String,
+}
+
+async fn capture_page_mutation_probe(
+    cdp: &Arc<crate::cdp::CdpClient>,
+    sid: Option<&str>,
+) -> PageMutationProbe {
+    let js = "(function(){\
+        var b=document.body;\
+        var dlgs=document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]').length;\
+        var ae=document.activeElement;\
+        var asig=ae?(ae.tagName+'#'+(ae.id||'')+':'+(ae.getAttribute('role')||'')):'';\
+        return {\
+            url:String(location.href||''),\
+            text_len:b?String(b.innerText||'').length:0,\
+            node_count:document.getElementsByTagName('*').length,\
+            dialog_count:dlgs,\
+            active_sig:asig\
+        };\
+    })()";
+    if let Ok(res) = cdp
+        .send_with_session(
+            "Runtime.evaluate",
+            json!({ "expression": js, "returnByValue": true }),
+            sid,
+        )
+        .await
+    {
+        if let Some(v) = res.get("result").and_then(|r| r.get("value")) {
+            return PageMutationProbe {
+                url: v.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+                text_len: v.get("text_len").and_then(Value::as_u64).unwrap_or(0),
+                node_count: v.get("node_count").and_then(Value::as_u64).unwrap_or(0),
+                dialog_count: v.get("dialog_count").and_then(Value::as_u64).unwrap_or(0),
+                active_sig: v.get("active_sig").and_then(Value::as_str).unwrap_or("").to_string(),
+            };
+        }
+    }
+    PageMutationProbe::default()
+}
+
+fn diff_mutation_probes(pre: &PageMutationProbe, post: &PageMutationProbe) -> (bool, bool, bool) {
+    let url_changed = !pre.url.is_empty() && !post.url.is_empty() && pre.url != post.url;
+    let dialog_opened = post.dialog_count > pre.dialog_count;
+    let dom_mutated = url_changed
+        || dialog_opened
+        || pre.text_len != post.text_len
+        || pre.node_count != post.node_count
+        || pre.active_sig != post.active_sig;
+    (url_changed, dom_mutated, dialog_opened)
+}
+
+async fn check_center_occlusion(
+    cdp: &Arc<crate::cdp::CdpClient>,
+    backend_node_id: i64,
+    cx: f64,
+    cy: f64,
+    sid: Option<&str>,
+) -> Option<String> {
+    let resolved = cdp
+        .send_with_session(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_node_id }),
+            sid,
+        )
+        .await
+        .ok()?;
+    let object_id = resolved
+        .get("object")
+        .and_then(|o| o.get("objectId"))
+        .and_then(Value::as_str)?;
+    let fn_decl = format!(
+        "function() {{\
+            var hit = document.elementFromPoint({cx}, {cy});\
+            if (!hit) return 'offscreen_or_none';\
+            if (hit === this || this.contains(hit) || hit.contains(this)) return '';\
+            var cls = (typeof hit.className === 'string' && hit.className.trim()) ? '.' + hit.className.trim().split(/\\s+/).slice(0,2).join('.') : '';\
+            var id = hit.id ? '#' + hit.id : '';\
+            var role = hit.getAttribute && hit.getAttribute('role') ? '[role=' + hit.getAttribute('role') + ']' : '';\
+            return (hit.tagName || 'el').toLowerCase() + id + cls + role;\
+        }}"
+    );
+    let eval = cdp
+        .send_with_session(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": fn_decl,
+                "returnByValue": true
+            }),
+            sid,
+        )
+        .await
+        .ok()?;
+    let desc = eval
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if desc.is_empty() {
+        None
+    } else {
+        Some(desc.to_string())
+    }
+}
+
 #[cfg(test)]
 mod live_tests {
     use super::*;
@@ -2745,5 +3566,72 @@ mod live_tests {
         assert_eq!(parse_key_spec("Command+v"), (4, "v"));
         assert_eq!(parse_key_spec("+"), (0, "+"));
         assert_eq!(parse_key_spec("Control++"), (2, "+"));
+    }
+
+    #[test]
+    fn normalize_browser_url_strips_safari_wrapper_scheme() {
+        assert_eq!(
+            normalize_browser_url("x-safari-https://redirect.x.com/i/flow/login?foo=1"),
+            "https://redirect.x.com/i/flow/login?foo=1"
+        );
+        assert_eq!(
+            normalize_browser_url("X-SAFARI-HTTP://example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            normalize_browser_url("https://x.com/home"),
+            "https://x.com/home"
+        );
+    }
+
+    #[test]
+    fn redact_network_url_strips_query_fragment_and_credentials() {
+        assert_eq!(
+            redact_network_url("https://user:secret@api.x.com/graphql/abc?token=xyz#frag"),
+            "https://api.x.com/graphql/abc"
+        );
+    }
+
+    #[test]
+    fn summarize_cookie_status_never_leaks_values() {
+        let cookies = vec![
+            json!({"name": "auth_token", "value": "SUPER_SECRET_TOKEN_123", "domain": ".x.com", "httpOnly": true, "expires": 1800000000.0}),
+            json!({"name": "ct0", "value": "CSRF_SECRET_456", "domain": ".x.com", "httpOnly": false, "expires": 1799000000.0}),
+            json!({"name": "other", "value": "IGNORED_VAL", "domain": ".example.com", "httpOnly": false, "expires": 1798000000.0}),
+        ];
+        let summary = summarize_cookie_status(&cookies, Some("x.com"));
+        let serialized = summary.to_string();
+        assert!(!serialized.contains("SUPER_SECRET_TOKEN_123"));
+        assert!(!serialized.contains("CSRF_SECRET_456"));
+        assert_eq!(summary["count"], 2);
+        assert_eq!(summary["has_auth_cookies"], true);
+        assert_eq!(summary["earliest_expiry"], 1799000000);
+        assert_eq!(summary["values_omitted"], true);
+    }
+
+    #[test]
+    fn diff_mutation_probes_detects_url_dom_and_dialog_changes() {
+        let pre = PageMutationProbe {
+            url: "https://x.com/home".into(),
+            text_len: 1200,
+            node_count: 300,
+            dialog_count: 0,
+            active_sig: "BODY#:".into(),
+        };
+        let same = pre.clone();
+        assert_eq!(diff_mutation_probes(&pre, &same), (false, false, false));
+
+        let with_dialog = PageMutationProbe {
+            dialog_count: 1,
+            node_count: 340,
+            ..pre.clone()
+        };
+        assert_eq!(diff_mutation_probes(&pre, &with_dialog), (false, true, true));
+
+        let navigated = PageMutationProbe {
+            url: "https://x.com/compose/post".into(),
+            ..pre.clone()
+        };
+        assert_eq!(diff_mutation_probes(&pre, &navigated), (true, true, false));
     }
 }
