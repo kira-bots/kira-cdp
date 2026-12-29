@@ -378,26 +378,45 @@ pub fn is_otp_target(autocomplete: Option<&str>, label: &str) -> bool {
     OTP_LABEL_MARKERS.iter().any(|m| norm.contains(m))
 }
 
+fn path_matches_sensitive_segment(path: &str, prefix: &str) -> bool {
+    if path == prefix {
+        return true;
+    }
+    if path.starts_with(&format!("{prefix}/")) || path.ends_with(prefix) {
+        return true;
+    }
+    // Check whole path-segment boundary so `/pay` never falsely matches `/paypal`.
+    if let Some(pos) = path.find(prefix) {
+        let end = pos + prefix.len();
+        let before_ok = pos == 0 || path.as_bytes()[pos - 1] == b'/';
+        let after_ok = end == path.len() || path.as_bytes()[end] == b'/';
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects whether the current URL path or SPA hash fragment is sensitive
 /// (`/checkout`, `/pay`, `/oauth/authorize`, `/settings/security`, etc.), after percent-decoding.
 pub fn matched_sensitive_url_path(page_url: &str) -> Option<&'static str> {
     let parsed = Url::parse(page_url).ok()?;
     let decoded_path = percent_decode_lossy(&percent_decode_lossy(parsed.path())).to_ascii_lowercase();
     for &prefix in SENSITIVE_URL_PATH_PREFIXES {
-        if decoded_path == prefix
-            || decoded_path.starts_with(&format!("{prefix}/"))
-            || decoded_path.contains(prefix)
-        {
+        if path_matches_sensitive_segment(&decoded_path, prefix) {
             return Some(prefix);
         }
     }
     if let Some(frag) = parsed.fragment() {
         let decoded_frag = percent_decode_lossy(&percent_decode_lossy(frag)).to_ascii_lowercase();
+        let frag_path = decoded_frag.split('?').next().unwrap_or(&decoded_frag);
+        let normalized_frag = if frag_path.starts_with('/') {
+            frag_path.to_string()
+        } else {
+            format!("/{frag_path}")
+        };
         for &prefix in SENSITIVE_URL_PATH_PREFIXES {
-            if decoded_frag == prefix
-                || decoded_frag.starts_with(&format!("{prefix}/"))
-                || decoded_frag.contains(prefix)
-            {
+            if path_matches_sensitive_segment(&normalized_frag, prefix) {
                 return Some(prefix);
             }
         }
@@ -446,13 +465,19 @@ pub fn classify_action(target: &ActionTarget<'_>) -> Decision {
     }
 
     // 2. Irreversible EN + AR verbs on interactive controls.
+    // Ignore passive navigation links whose label merely mentions "post" (e.g. "View post", "Blog post")
+    // unless the link carries an explicit destructive/transactional verb (delete/remove/buy/pay/transfer).
     if let Some(matched) = match_irreversible_label(target.label) {
-        let display_label = target.label.trim();
-        return Decision::RequireHitl {
-            summary: format!("Confirm action \"{display_label}\" (matched rule: {matched})"),
-            matched_rule: format!("irreversible_verb:{matched}"),
-            target_rect: target.rect,
-        };
+        let is_nav_link = target.role.eq_ignore_ascii_case("link") || target.tag.eq_ignore_ascii_case("a");
+        let is_benign_nav_word = matches!(matched, "post" | "reply" | "share" | "publish" | "submit");
+        if !(is_nav_link && is_benign_nav_word) {
+            let display_label = target.label.trim();
+            return Decision::RequireHitl {
+                summary: format!("Confirm action \"{display_label}\" (matched rule: {matched})"),
+                matched_rule: format!("irreversible_verb:{matched}"),
+                target_rect: target.rect,
+            };
+        }
     }
 
     // 3. `<form method="POST">` submission check.

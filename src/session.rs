@@ -705,15 +705,25 @@ impl BrowserService {
         }
 
         // Scroll target into view, inspect hit-test occlusion, capture pre-action probe, and dispatch CDP action.
-        let pre_probe = capture_page_mutation_probe(&session.browser.cdp, sid).await;
+        let pre_probe =
+            capture_page_mutation_probe(&session.browser.cdp, Some(resolved.backend_node_id), sid).await;
         let _ = session
             .browser
             .cdp
             .dom_scroll_into_view_if_needed(resolved.backend_node_id, sid)
             .await;
-        let click_rect = query_element_rect(&session.browser.cdp, resolved.backend_node_id, sid)
-            .await
-            .unwrap_or(resolved.rect);
+        let click_rect = match query_element_rect(&session.browser.cdp, resolved.backend_node_id, sid).await {
+            Some(r) if r.width >= 1.0 && r.height >= 1.0 => r,
+            _ => {
+                return Ok(json!({
+                    "status": "target_not_clickable",
+                    "ok": false,
+                    "action_dispatched": false,
+                    "verdict": "not_clickable",
+                    "reason": "Target element has zero or detached bounding box after scroll",
+                }));
+            }
+        };
         let (cx, cy) = click_rect.center();
         let occluded_by = check_center_occlusion(
             &session.browser.cdp,
@@ -723,8 +733,23 @@ impl BrowserService {
             sid,
         )
         .await;
-        let real_mouse = params.get("real_mouse").or_else(|| params.get("realMouse")).and_then(Value::as_bool).unwrap_or(true);
-        let dispatch_method = if real_mouse { "cdp_mouse_event" } else { "cdp_mouse_event" };
+        if let Some(ref blocker) = occluded_by {
+            return Ok(json!({
+                "status": "occluded",
+                "ok": false,
+                "action_dispatched": false,
+                "verdict": "occluded",
+                "occluded_by": blocker,
+                "target_rect": {
+                    "x": click_rect.x,
+                    "y": click_rect.y,
+                    "width": click_rect.width,
+                    "height": click_rect.height,
+                },
+                "message": format!("Target center ({cx:.0},{cy:.0}) is occluded by {blocker}; click was NOT dispatched"),
+            }));
+        }
+        let dispatch_method = "cdp_mouse_event";
 
         match kind {
             ActionKind::Click => {
@@ -791,16 +816,25 @@ impl BrowserService {
             ActionKind::Scroll => {}
         }
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let post_probe = capture_page_mutation_probe(&session.browser.cdp, sid).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let post_probe =
+            capture_page_mutation_probe(&session.browser.cdp, Some(resolved.backend_node_id), sid).await;
         let (url_changed, dom_mutated, dialog_opened) = diff_mutation_probes(&pre_probe, &post_probe);
+        let verdict = if url_changed {
+            "navigated"
+        } else if dom_mutated || dialog_opened {
+            "changed"
+        } else {
+            "no_change"
+        };
 
         let (snap, passkey_hint) = capture_compiled_snapshot(session, DEFAULT_SNAPSHOT_ELEMENTS).await?;
         let new_snapshot_id = snap.snapshot_id.clone();
-        let mut resp = json!({
+        let resp = json!({
             "status": "ok",
             "ok": true,
             "action_dispatched": true,
+            "verdict": verdict,
             "method": dispatch_method,
             "target_rect": {
                 "x": click_rect.x,
@@ -808,7 +842,11 @@ impl BrowserService {
                 "width": click_rect.width,
                 "height": click_rect.height,
             },
-            "occluded_by": occluded_by,
+            "target_state": {
+                "before": pre_probe.target_sig,
+                "after": post_probe.target_sig,
+            },
+            "occluded_by": Value::Null,
             "url_changed": url_changed,
             "dom_mutated": dom_mutated,
             "dialog_opened": dialog_opened,
@@ -816,11 +854,6 @@ impl BrowserService {
             "snapshot": snap,
             "passkeyHint": passkey_hint,
         });
-        if occluded_by.is_some() && !url_changed && !dom_mutated && !dialog_opened {
-            if let Some(obj) = resp.as_object_mut() {
-                obj.insert("warning".to_string(), json!("click_possibly_occluded"));
-            }
-        }
         Ok(resp)
     }
 
@@ -845,10 +878,19 @@ impl BrowserService {
 
         let started = std::time::Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        let mut sessions = self.sessions.lock().await;
-        let session = self.ensure_session(&mut sessions, &key).await?;
-        session.screencast.assert_llm_permitted()?;
-        let sid = session.page_session_id.as_deref();
+        // Acquire sessions lock ONLY long enough to borrow the CDP handle & current URL,
+        // releasing it before polling so other profiles and human takeover are never blocked.
+        let (cdp_handle, sid_owned, initial_url) = {
+            let mut sessions = self.sessions.lock().await;
+            let session = self.ensure_session(&mut sessions, &key).await?;
+            session.screencast.assert_llm_permitted()?;
+            (
+                Arc::clone(&session.browser.cdp),
+                session.page_session_id.clone(),
+                session.current_url.clone(),
+            )
+        };
+        let sid = sid_owned.as_deref();
 
         let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
         let txt_json = serde_json::to_string(&text).unwrap_or_else(|_| "null".into());
@@ -885,12 +927,10 @@ impl BrowserService {
         );
 
         let mut matched = false;
-        let mut last_url = session.current_url.clone();
+        let mut last_url = initial_url;
         let mut dialog_count = 0u64;
         loop {
-            if let Ok(eval_res) = session
-                .browser
-                .cdp
+            if let Ok(eval_res) = cdp_handle
                 .send_with_session(
                     "Runtime.evaluate",
                     json!({ "expression": probe_js, "returnByValue": true }),
@@ -916,6 +956,8 @@ impl BrowserService {
         }
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        let mut sessions = self.sessions.lock().await;
+        let session = self.ensure_session(&mut sessions, &key).await?;
         let (snap, passkey_hint) = capture_compiled_snapshot(session, DEFAULT_SNAPSHOT_ELEMENTS).await?;
         Ok(json!({
             "status": if matched { "ok" } else { "timeout" },
@@ -953,12 +995,34 @@ impl BrowserService {
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
+        // Pre-resolve initial ref -> (role, label) signatures from the starting snapshot so that
+        // if an earlier step renumbers refs on a new snapshot, subsequent steps NEVER click a
+        // different element accidentally.
+        let initial_ref_sigs: HashMap<String, (String, String)> = {
+            let mut map = HashMap::new();
+            if let Some(ref start_sid) = active_snapshot_id {
+                let sessions = self.sessions.lock().await;
+                if let Some(session) = sessions.get(&key) {
+                    for step in &steps {
+                        if let Some(r) = step.get("ref").and_then(Value::as_str) {
+                            if let Ok((_, elem)) = session.compiler.resolve_ref(start_sid, r) {
+                                map.insert(r.to_string(), (elem.role.clone(), elem.label.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            map
+        };
+
         let mut results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut stopped_reason: Option<String> = None;
         let mut last_snapshot: Value = Value::Null;
 
         for (idx, step) in steps.iter().enumerate() {
             let mut step_obj = step.as_object().cloned().unwrap_or_default();
+            // Security invariant (A3): NEVER trust model-supplied per-step `"approved"` flags.
+            step_obj.remove("approved");
             step_obj.insert("spaceId".into(), json!(key.space_id()));
             step_obj.insert("profileId".into(), json!(key.profile_id()));
             let step_action = step_obj
@@ -975,6 +1039,63 @@ impl BrowserService {
                     .unwrap_or_else(|| Value::Object(step_obj.clone()));
                 self.rpc_wait_for(key.clone(), wait_params).await
             } else {
+                // If an earlier step produced a fresh snapshot, verify that any ref carried from
+                // the initial snapshot still points to the same (role, label), remapping if unique.
+                if idx > 0 {
+                    if let (Some(orig_ref), Some(ref cur_sid)) = (
+                        step_obj.get("ref").and_then(Value::as_str).map(ToString::to_string),
+                        active_snapshot_id.clone(),
+                    ) {
+                        if let Some((orig_role, orig_label)) = initial_ref_sigs.get(&orig_ref) {
+                            let remapped: Result<String, String> = {
+                                let sessions = self.sessions.lock().await;
+                                if let Some(session) = sessions.get(&key) {
+                                    let direct_ok = session
+                                        .compiler
+                                        .resolve_ref(cur_sid, &orig_ref)
+                                        .ok()
+                                        .map(|(_, e)| &e.role == orig_role && &e.label == orig_label)
+                                        .unwrap_or(false);
+                                    if direct_ok {
+                                        Ok(orig_ref.clone())
+                                    } else if let Some(elems) = last_snapshot.get("elements").and_then(Value::as_array) {
+                                        let matches: Vec<&str> = elems
+                                            .iter()
+                                            .filter(|e| {
+                                                e.get("role").and_then(Value::as_str) == Some(orig_role.as_str())
+                                                    && e.get("label").and_then(Value::as_str) == Some(orig_label.as_str())
+                                            })
+                                            .filter_map(|e| e.get("ref").and_then(Value::as_str))
+                                            .collect();
+                                        if matches.len() == 1 {
+                                            Ok(matches[0].to_string())
+                                        } else {
+                                            Err(format!("ref '{orig_ref}' changed after previous step mutation"))
+                                        }
+                                    } else {
+                                        Err(format!("ref '{orig_ref}' invalidated by previous step"))
+                                    }
+                                } else {
+                                    Ok(orig_ref.clone())
+                                }
+                            };
+                            match remapped {
+                                Ok(resolved_ref) => {
+                                    step_obj.insert("ref".into(), json!(resolved_ref));
+                                }
+                                Err(msg) => {
+                                    results.push(json!({
+                                        "step": idx,
+                                        "action": step_action,
+                                        "error": msg,
+                                    }));
+                                    stopped_reason = Some(format!("ref_changed_at_step_{idx}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if !step_obj.contains_key("snapshotId") && !step_obj.contains_key("snapshot_id") {
                     if let Some(ref sid) = active_snapshot_id {
                         step_obj.insert("snapshotId".into(), json!(sid));
@@ -989,7 +1110,11 @@ impl BrowserService {
             match step_res {
                 Ok(mut val) => {
                     if let Some(snap) = val.get("snapshot").cloned() {
-                        if let Some(new_sid) = snap.get("snapshot_id").and_then(Value::as_str) {
+                        if let Some(new_sid) = snap
+                            .get("snapshotId")
+                            .or_else(|| snap.get("snapshot_id"))
+                            .and_then(Value::as_str)
+                        {
                             active_snapshot_id = Some(new_sid.to_string());
                         }
                         last_snapshot = snap;
@@ -1222,6 +1347,7 @@ impl BrowserService {
             .cdp
             .page_capture_screenshot(format, quality, clip.as_ref(), sid)
             .await?;
+        let mut actually_annotated = false;
         let final_b64 = if format == "jpeg" {
             if let Some(ref_id) = highlight_ref {
                 if let Some(active_id) = session.compiler.active_snapshot_id().map(ToString::to_string) {
@@ -1230,6 +1356,7 @@ impl BrowserService {
                             .decode(raw_b64.as_bytes())
                             .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
                         let annotated = annotate_red_box_jpeg(&raw, elem.rect, 1.0)?;
+                        actually_annotated = true;
                         BASE64.encode(annotated)
                     } else {
                         raw_b64
@@ -1249,7 +1376,8 @@ impl BrowserService {
             "base64": final_b64,
             "width": session.viewport_width,
             "height": session.viewport_height,
-            "annotated": highlight_ref.is_some() || annotate_refs,
+            "annotated": actually_annotated,
+            "annotateRequested": annotate_refs,
             "url": session.current_url,
         }))
     }
@@ -2870,7 +2998,12 @@ fn spawn_redacted_network_listener(
     log: Arc<Mutex<VecDeque<RedactedNetworkEntry>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        while let Ok(ev) = events.recv().await {
+        loop {
+            let ev = match events.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match ev.method.as_str() {
                 "Network.requestWillBeSent" => {
                     let req_type = ev
@@ -2969,9 +3102,9 @@ fn spawn_redacted_network_listener(
 /// Summarizes CDP cookies into strictly redacted metadata with ZERO cookie values.
 pub fn summarize_cookie_status(cookies: &[Value], domain_filter: Option<&str>) -> Value {
     let mut names: Vec<String> = Vec::new();
+    let mut likely_auth_cookies: Vec<String> = Vec::new();
     let mut domains: HashSet<String> = HashSet::new();
     let mut earliest_expiry: Option<f64> = None;
-    let mut has_auth_cookies = false;
 
     for c in cookies {
         let domain = c
@@ -3001,14 +3134,16 @@ pub fn summarize_cookie_status(cookies: &[Value], domain_filter: Option<&str>) -
                 | "sid"
                 | "twid"
                 | "user_session"
+                | "logged_in"
                 | "__host-session"
                 | "__secure-session"
+                | "__secure-1psid"
+                | "__secure-3psid"
         ) || lower_name.contains("auth")
             || lower_name.contains("session")
             || lower_name.contains("token")
-            || c.get("httpOnly").and_then(Value::as_bool) == Some(true)
         {
-            has_auth_cookies = true;
+            likely_auth_cookies.push(name.to_string());
         }
         names.push(name.to_string());
         if !domain.is_empty() {
@@ -3026,6 +3161,9 @@ pub fn summarize_cookie_status(cookies: &[Value], domain_filter: Option<&str>) -
 
     names.sort();
     names.dedup();
+    likely_auth_cookies.sort();
+    likely_auth_cookies.dedup();
+    let has_auth_cookies = !likely_auth_cookies.is_empty();
     let mut sorted_domains: Vec<String> = domains.into_iter().collect();
     sorted_domains.sort();
 
@@ -3033,6 +3171,7 @@ pub fn summarize_cookie_status(cookies: &[Value], domain_filter: Option<&str>) -
         "status": "ok",
         "count": names.len(),
         "names": names,
+        "likely_auth_cookies": likely_auth_cookies,
         "has_auth_cookies": has_auth_cookies,
         "domains": sorted_domains,
         "earliest_expiry": earliest_expiry.map(|e| e as i64),
@@ -3047,17 +3186,19 @@ struct PageMutationProbe {
     node_count: u64,
     dialog_count: u64,
     active_sig: String,
+    target_sig: String,
 }
 
 async fn capture_page_mutation_probe(
     cdp: &Arc<crate::cdp::CdpClient>,
+    target_backend_node_id: Option<i64>,
     sid: Option<&str>,
 ) -> PageMutationProbe {
     let js = "(function(){\
         var b=document.body;\
         var dlgs=document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]').length;\
         var ae=document.activeElement;\
-        var asig=ae?(ae.tagName+'#'+(ae.id||'')+':'+(ae.getAttribute('role')||'')):'';\
+        var asig=ae?(ae.tagName+'#'+(ae.id||'')+':'+(ae.getAttribute('role')||'')+':'+(ae.value!==undefined?String(ae.value).length:'')):'';\
         return {\
             url:String(location.href||''),\
             text_len:b?String(b.innerText||'').length:0,\
@@ -3066,6 +3207,7 @@ async fn capture_page_mutation_probe(
             active_sig:asig\
         };\
     })()";
+    let mut probe = PageMutationProbe::default();
     if let Ok(res) = cdp
         .send_with_session(
             "Runtime.evaluate",
@@ -3075,16 +3217,44 @@ async fn capture_page_mutation_probe(
         .await
     {
         if let Some(v) = res.get("result").and_then(|r| r.get("value")) {
-            return PageMutationProbe {
-                url: v.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-                text_len: v.get("text_len").and_then(Value::as_u64).unwrap_or(0),
-                node_count: v.get("node_count").and_then(Value::as_u64).unwrap_or(0),
-                dialog_count: v.get("dialog_count").and_then(Value::as_u64).unwrap_or(0),
-                active_sig: v.get("active_sig").and_then(Value::as_str).unwrap_or("").to_string(),
-            };
+            probe.url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            probe.text_len = v.get("text_len").and_then(Value::as_u64).unwrap_or(0);
+            probe.node_count = v.get("node_count").and_then(Value::as_u64).unwrap_or(0);
+            probe.dialog_count = v.get("dialog_count").and_then(Value::as_u64).unwrap_or(0);
+            probe.active_sig = v.get("active_sig").and_then(Value::as_str).unwrap_or("").to_string();
         }
     }
-    PageMutationProbe::default()
+    if let Some(bnid) = target_backend_node_id {
+        if let Ok(resolved) = cdp
+            .send_with_session("DOM.resolveNode", json!({ "backendNodeId": bnid }), sid)
+            .await
+        {
+            if let Some(oid) = resolved.get("object").and_then(|o| o.get("objectId")).and_then(Value::as_str) {
+                let fn_decl = "function(){\
+                    var v=(this.value!==undefined)?String(this.value).length:'';\
+                    var chk=(this.checked!==undefined)?String(!!this.checked):'';\
+                    var ap=this.getAttribute?(this.getAttribute('aria-pressed')||''):'';\
+                    var ac=this.getAttribute?(this.getAttribute('aria-checked')||''):'';\
+                    var ax=this.getAttribute?(this.getAttribute('aria-expanded')||''):'';\
+                    var cls=(typeof this.className==='string')?this.className.slice(0,120):'';\
+                    return 'v='+v+'|chk='+chk+'|ap='+ap+'|ac='+ac+'|ax='+ax+'|cls='+cls;\
+                }";
+                if let Ok(r) = cdp
+                    .send_with_session(
+                        "Runtime.callFunctionOn",
+                        json!({ "objectId": oid, "functionDeclaration": fn_decl, "returnByValue": true }),
+                        sid,
+                    )
+                    .await
+                {
+                    if let Some(sig) = r.get("result").and_then(|x| x.get("value")).and_then(Value::as_str) {
+                        probe.target_sig = sig.to_string();
+                    }
+                }
+            }
+        }
+    }
+    probe
 }
 
 fn diff_mutation_probes(pre: &PageMutationProbe, post: &PageMutationProbe) -> (bool, bool, bool) {
@@ -3094,7 +3264,8 @@ fn diff_mutation_probes(pre: &PageMutationProbe, post: &PageMutationProbe) -> (b
         || dialog_opened
         || pre.text_len != post.text_len
         || pre.node_count != post.node_count
-        || pre.active_sig != post.active_sig;
+        || pre.active_sig != post.active_sig
+        || (!pre.target_sig.is_empty() && pre.target_sig != post.target_sig);
     (url_changed, dom_mutated, dialog_opened)
 }
 
@@ -3617,9 +3788,16 @@ mod live_tests {
             node_count: 300,
             dialog_count: 0,
             active_sig: "BODY#:".into(),
+            target_sig: "v=|chk=|ap=false|ac=|ax=|cls=like".into(),
         };
         let same = pre.clone();
         assert_eq!(diff_mutation_probes(&pre, &same), (false, false, false));
+
+        let toggled = PageMutationProbe {
+            target_sig: "v=|chk=|ap=true|ac=|ax=|cls=like active".into(),
+            ..pre.clone()
+        };
+        assert_eq!(diff_mutation_probes(&pre, &toggled), (false, true, false));
 
         let with_dialog = PageMutationProbe {
             dialog_count: 1,
