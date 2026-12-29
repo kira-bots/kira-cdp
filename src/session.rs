@@ -749,7 +749,11 @@ impl BrowserService {
                 "message": format!("Target center ({cx:.0},{cy:.0}) is occluded by {blocker}; click was NOT dispatched"),
             }));
         }
-        let dispatch_method = "cdp_mouse_event";
+        let dispatch_method = match kind {
+            ActionKind::Click => "cdp_mouse_event",
+            ActionKind::Type { .. } | ActionKind::Select | ActionKind::PressEnter => "cdp_keyboard_event",
+            ActionKind::Scroll => "cdp_scroll_event",
+        };
 
         match kind {
             ActionKind::Click => {
@@ -903,7 +907,7 @@ impl BrowserService {
                 var sel={sel_json}, txt={txt_json}, urlInc={url_json}, wantDlg={dlg_json}, gone={gone_json};\
                 var href=String(location.href||'');\
                 var bodyTxt=String((document.body&&document.body.innerText)||'');\
-                var dlgs=document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]').length;\
+                var dlgs=document.querySelectorAll('[role=\"dialog\"],[role=\"alertdialog\"],dialog[open],[aria-modal=\"true\"]').length;\
                 var ok=true;\
                 if(sel!==null){{\
                     var found=false;\
@@ -3196,7 +3200,7 @@ async fn capture_page_mutation_probe(
 ) -> PageMutationProbe {
     let js = "(function(){\
         var b=document.body;\
-        var dlgs=document.querySelectorAll('[role=\"dialog\"],dialog[open],[aria-modal=\"true\"]').length;\
+        var dlgs=document.querySelectorAll('[role=\"dialog\"],[role=\"alertdialog\"],dialog[open],[aria-modal=\"true\"]').length;\
         var ae=document.activeElement;\
         var asig=ae?(ae.tagName+'#'+(ae.id||'')+':'+(ae.getAttribute('role')||'')+':'+(ae.value!==undefined?String(ae.value).length:'')):'';\
         return {\
