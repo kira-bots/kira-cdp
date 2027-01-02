@@ -18,8 +18,8 @@ use tracing::{debug, info};
 
 use crate::cdp::{is_scheme_allowed, CdpError, KeyEventParams, MouseEventParams, ViewportClip};
 use crate::hitl_guard::{
-    annotate_red_box_jpeg, classify_action, ActionKind, ActionTarget, AnnotateError, Decision,
-    Rect,
+    annotate_red_box_jpeg, classify_action, is_otp_target, is_password_target, is_payment_target,
+    ActionKind, ActionTarget, AnnotateError, Decision, Rect,
 };
 use crate::launcher::{should_hibernate, LauncherConfig, LauncherError, RunningBrowser};
 use crate::profile_vault::{ProfileKey, ProfileVault, VaultError};
@@ -28,8 +28,9 @@ use crate::screencast::{
     ScreencastFrame,
 };
 use crate::snapshot::{
-    parse_cdp_ax_tree, parse_cdp_dom_snapshot, BrowserPageSnapshot, SnapshotCompileOptions,
-    SnapshotCompiler, SnapshotError, ViewportMetrics, DEFAULT_SNAPSHOT_ELEMENTS,
+    parse_cdp_ax_tree, parse_cdp_dom_snapshot, redact_sensitive_text, BrowserPageSnapshot,
+    SnapshotCompileOptions, SnapshotCompiler, SnapshotError, ViewportMetrics,
+    DEFAULT_SNAPSHOT_ELEMENTS,
 };
 use crate::ssrf_proxy::{HostResolver, SsrfError, SsrfGuard};
 
@@ -571,8 +572,17 @@ impl BrowserService {
                     .as_ref()
                     .map(|(u, r)| (u.as_str(), r)),
             );
-            if let Some(early) =
-                enforce_hitl_decision(decision, approved, &session.browser.cdp, sid).await?
+            let dsf = session_device_scale_factor(session.mobile_viewport);
+            let target_bnid = target_ref.as_ref().map(|(_, r)| r.backend_node_id);
+            if let Some(early) = enforce_hitl_decision(
+                decision,
+                approved,
+                &session.browser.cdp,
+                sid,
+                target_bnid,
+                dsf,
+            )
+            .await?
             {
                 return Ok(early);
             }
@@ -610,8 +620,16 @@ impl BrowserService {
                 (u.to_string(), r.clone())
             };
             let decision = classify_focus_action(&page_url, &resolved);
-            if let Some(early) =
-                enforce_hitl_decision(decision, approved, &session.browser.cdp, sid).await?
+            let dsf = session_device_scale_factor(session.mobile_viewport);
+            if let Some(early) = enforce_hitl_decision(
+                decision,
+                approved,
+                &session.browser.cdp,
+                sid,
+                Some(resolved.backend_node_id),
+                dsf,
+            )
+            .await?
             {
                 return Ok(early);
             }
@@ -698,8 +716,16 @@ impl BrowserService {
             rect: Some(resolved.rect),
         });
 
-        if let Some(early) =
-            enforce_hitl_decision(decision, approved, &session.browser.cdp, sid).await?
+        let dsf = session_device_scale_factor(session.mobile_viewport);
+        if let Some(early) = enforce_hitl_decision(
+            decision,
+            approved,
+            &session.browser.cdp,
+            sid,
+            Some(resolved.backend_node_id),
+            dsf,
+        )
+        .await?
         {
             return Ok(early);
         }
@@ -882,14 +908,15 @@ impl BrowserService {
 
         let started = std::time::Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        // Acquire sessions lock ONLY long enough to borrow the CDP handle & current URL,
+        // Acquire sessions lock ONLY long enough to borrow the CDP handle, screencast guard & current URL,
         // releasing it before polling so other profiles and human takeover are never blocked.
-        let (cdp_handle, sid_owned, initial_url) = {
+        let (cdp_handle, screencast, sid_owned, initial_url) = {
             let mut sessions = self.sessions.lock().await;
             let session = self.ensure_session(&mut sessions, &key).await?;
             session.screencast.assert_llm_permitted()?;
             (
                 Arc::clone(&session.browser.cdp),
+                Arc::clone(&session.screencast),
                 session.page_session_id.clone(),
                 session.current_url.clone(),
             )
@@ -934,6 +961,7 @@ impl BrowserService {
         let mut last_url = initial_url;
         let mut dialog_count = 0u64;
         loop {
+            screencast.assert_llm_permitted()?;
             if let Ok(eval_res) = cdp_handle
                 .send_with_session(
                     "Runtime.evaluate",
@@ -962,6 +990,7 @@ impl BrowserService {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let mut sessions = self.sessions.lock().await;
         let session = self.ensure_session(&mut sessions, &key).await?;
+        session.screencast.assert_llm_permitted()?;
         let (snap, passkey_hint) = capture_compiled_snapshot(session, DEFAULT_SNAPSHOT_ELEMENTS).await?;
         Ok(json!({
             "status": if matched { "ok" } else { "timeout" },
@@ -1198,6 +1227,8 @@ impl BrowserService {
                 var sel={sel_json}, lim={limit};\
                 var out=[];\
                 var list=[];\
+                var sensRe=/(password|passcode|passphrase|pin\\s*code|card\\s*number|credit\\s*card|debit\\s*card|cvv|cvc|security\\s*code|expiration|expiry|iban|one[- ]?time|otp|verification\\s*code|2fa|two-factor|authenticator|sms\\s*code)/i;\
+                function containsPiercing(anc, node){{ var cur=node, g=0; while(cur&&g<64){{ if(cur===anc)return true; cur=cur.parentNode||cur.host||null; g++; }} return false; }}\
                 try{{ list=Array.prototype.slice.call(document.querySelectorAll(sel)); }}catch(e){{ return {{ error: String(e), count: 0, elements: [] }}; }}\
                 for(var i=0;i<Math.min(list.length,lim);i++){{\
                     var el=list[i];\
@@ -1206,16 +1237,26 @@ impl BrowserService {
                     var vis=(r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none'&&parseFloat(cs.opacity||'1')>0.01);\
                     var cx=r.left+r.width/2, cy=r.top+r.height/2;\
                     var hit=(vis&&cx>=0&&cy>=0&&cx<=window.innerWidth&&cy<=window.innerHeight)?document.elementFromPoint(cx,cy):null;\
-                    var hitMatches=hit?(hit===el||el.contains(hit)||hit.contains(el)):false;\
+                    var d=0; while(hit&&hit.shadowRoot&&typeof hit.shadowRoot.elementFromPoint==='function'&&d<16){{ var inn=hit.shadowRoot.elementFromPoint(cx,cy); if(!inn||inn===hit)break; hit=inn; d++; }}\
+                    var hitMatches=hit?(hit===el||containsPiercing(el,hit)||containsPiercing(hit,el)):false;\
                     var occ=(!hitMatches&&hit)?(hit.tagName.toLowerCase()+(hit.id?'#'+hit.id:'')+(hit.getAttribute('role')?'[role='+hit.getAttribute('role')+']':'')):null;\
+                    var itype=String(el.getAttribute('type')||'').toLowerCase();\
+                    var ac=String(el.getAttribute('autocomplete')||'').toLowerCase();\
+                    var nAttr=String(el.getAttribute('name')||'');\
+                    var alAttr=String(el.getAttribute('aria-label')||'');\
+                    var phAttr=String(el.getAttribute('placeholder')||'');\
+                    var isSens=(itype==='password'||ac.indexOf('password')!==-1||ac.indexOf('cc-')!==-1||ac.indexOf('one-time-code')!==-1||sensRe.test(alAttr)||sensRe.test(phAttr)||sensRe.test(nAttr)||sensRe.test(String(el.id||'')));\
                     var aria={{}};\
-                    if(el.attributes){{ for(var a=0;a<el.attributes.length;a++){{ var an=el.attributes[a].name; if(an.indexOf('aria-')===0) aria[an]=el.attributes[a].value; }} }}\
+                    if(el.attributes){{ for(var a=0;a<el.attributes.length;a++){{ var an=el.attributes[a].name; if(an.indexOf('aria-')===0){{ aria[an]=(isSens&&(an==='aria-valuetext'||an==='aria-valuenow'))?'[REDACTED]':el.attributes[a].value; }} }} }}\
                     out.push({{\
                         index:i,\
                         tag:el.tagName.toLowerCase(),\
                         id:el.id||null,\
                         role:el.getAttribute('role')||null,\
-                        text:String(el.innerText||el.textContent||'').trim().slice(0,160),\
+                        input_type:itype||null,\
+                        autocomplete:ac||null,\
+                        sensitive:isSens,\
+                        text:isSens?'[REDACTED]':String(el.innerText||el.textContent||'').trim().slice(0,160),\
                         visible:vis,\
                         disabled:!!(el.disabled||el.getAttribute('aria-disabled')==='true'),\
                         aria:aria,\
@@ -1236,11 +1277,12 @@ impl BrowserService {
                 sid,
             )
             .await?;
-        let val = eval_res
+        let mut val = eval_res
             .get("result")
             .and_then(|r| r.get("value"))
             .cloned()
             .unwrap_or_else(|| json!({ "count": 0, "elements": [] }));
+        redact_dom_query_result(&mut val);
         Ok(val)
     }
 
@@ -1256,6 +1298,7 @@ impl BrowserService {
 
         let mut sessions = self.sessions.lock().await;
         let session = self.ensure_session(&mut sessions, &key).await?;
+        session.screencast.assert_llm_permitted()?;
         let log_arc = Arc::clone(&session.network_log);
         let current_url = session.current_url.clone();
         drop(sessions);
@@ -1304,6 +1347,7 @@ impl BrowserService {
 
         let mut sessions = self.sessions.lock().await;
         let session = self.ensure_session(&mut sessions, &key).await?;
+        session.screencast.assert_llm_permitted()?;
         let sid = session.page_session_id.as_deref();
         let raw_cookies = match session.browser.cdp.storage_get_cookies(sid).await {
             Ok(v) => v,
@@ -1346,31 +1390,52 @@ impl BrowserService {
         let sid = session.page_session_id.as_deref();
 
         let quality = if format == "jpeg" { Some(78) } else { None };
+        let dsf = session_device_scale_factor(session.mobile_viewport);
+        let highlight_rect = if format == "jpeg" {
+            if let Some(ref_id) = highlight_ref {
+                if let Some(active_id) = session.compiler.active_snapshot_id().map(ToString::to_string) {
+                    if let Ok((_, elem)) = session.compiler.resolve_ref(&active_id, ref_id) {
+                        let bnid = elem.backend_node_id;
+                        let fallback_rect = elem.rect;
+                        if clip.is_none() {
+                            let _ = session
+                                .browser
+                                .cdp
+                                .dom_scroll_into_view_if_needed(bnid, sid)
+                                .await;
+                            Some(
+                                query_element_rect(&session.browser.cdp, bnid, sid)
+                                    .await
+                                    .unwrap_or(fallback_rect),
+                            )
+                        } else {
+                            Some(fallback_rect)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let raw_b64 = session
             .browser
             .cdp
             .page_capture_screenshot(format, quality, clip.as_ref(), sid)
             .await?;
         let mut actually_annotated = false;
-        let final_b64 = if format == "jpeg" {
-            if let Some(ref_id) = highlight_ref {
-                if let Some(active_id) = session.compiler.active_snapshot_id().map(ToString::to_string) {
-                    if let Ok((_, elem)) = session.compiler.resolve_ref(&active_id, ref_id) {
-                        let raw = BASE64
-                            .decode(raw_b64.as_bytes())
-                            .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
-                        let annotated = annotate_red_box_jpeg(&raw, elem.rect, 1.0)?;
-                        actually_annotated = true;
-                        BASE64.encode(annotated)
-                    } else {
-                        raw_b64
-                    }
-                } else {
-                    raw_b64
-                }
-            } else {
-                raw_b64
-            }
+        let final_b64 = if let Some(rect) = highlight_rect {
+            let raw = BASE64
+                .decode(raw_b64.as_bytes())
+                .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
+            let annotated = annotate_red_box_jpeg(&raw, rect, dsf)?;
+            actually_annotated = true;
+            BASE64.encode(annotated)
         } else {
             raw_b64
         };
@@ -2009,8 +2074,23 @@ impl BrowserService {
                     if trimmed.is_empty() {
                         None
                     } else {
-                        crate::ssrf_proxy::validate_upstream_proxy_url(trimmed)
-                            .map_err(BrowserServiceError::InvalidParams)?;
+                        let mut blocked_ports = self
+                            .current_launcher_config()
+                            .ssrf_policy
+                            .blocked_ports;
+                        {
+                            let sessions = self.sessions.lock().await;
+                            for s in sessions.values() {
+                                if let Some(ref proxy) = s.browser.proxy {
+                                    blocked_ports.insert(proxy.local_addr().port());
+                                }
+                            }
+                        }
+                        crate::ssrf_proxy::validate_upstream_proxy_url_with_blocked_ports(
+                            trimmed,
+                            &blocked_ports,
+                        )
+                        .map_err(BrowserServiceError::InvalidParams)?;
                         Some(trimmed.to_string())
                     }
                 }
@@ -2725,11 +2805,90 @@ async fn dispatch_click(
     Ok(())
 }
 
+pub(crate) fn session_device_scale_factor(mobile_viewport: bool) -> f64 {
+    if mobile_viewport {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn redact_dom_query_result(val: &mut Value) {
+    let Some(elems) = val.get_mut("elements").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for el in elems.iter_mut() {
+        let input_type = el
+            .get("input_type")
+            .or_else(|| el.get("type"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let autocomplete = el
+            .get("autocomplete")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let flagged_sensitive = el
+            .get("sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut label_parts: Vec<String> = Vec::new();
+        if let Some(id) = el.get("id").and_then(Value::as_str) {
+            label_parts.push(id.to_string());
+        }
+        if let Some(aria) = el.get("aria").and_then(Value::as_object) {
+            for key in ["aria-label", "aria-placeholder", "aria-description"] {
+                if let Some(s) = aria.get(key).and_then(Value::as_str) {
+                    label_parts.push(s.to_string());
+                }
+            }
+        }
+        let label_probe = label_parts.join(" ");
+
+        let is_sensitive = flagged_sensitive
+            || is_password_target(input_type.as_deref(), autocomplete.as_deref(), &label_probe)
+            || is_payment_target(autocomplete.as_deref(), &label_probe)
+            || is_otp_target(autocomplete.as_deref(), &label_probe);
+
+        if let Some(obj) = el.as_object_mut() {
+            if is_sensitive {
+                obj.insert("sensitive".to_string(), Value::Bool(true));
+                obj.insert("text".to_string(), Value::String("[REDACTED]".to_string()));
+                if let Some(aria) = obj.get_mut("aria").and_then(Value::as_object_mut) {
+                    for (k, v) in aria.iter_mut() {
+                        if k.eq_ignore_ascii_case("aria-valuetext")
+                            || k.eq_ignore_ascii_case("aria-valuenow")
+                        {
+                            *v = Value::String("[REDACTED]".to_string());
+                        } else if let Some(s) = v.as_str() {
+                            *v = Value::String(redact_sensitive_text(s));
+                        }
+                    }
+                }
+            } else {
+                if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                    let redacted = redact_sensitive_text(t);
+                    obj.insert("text".to_string(), Value::String(redacted));
+                }
+                if let Some(aria) = obj.get_mut("aria").and_then(Value::as_object_mut) {
+                    for (_, v) in aria.iter_mut() {
+                        if let Some(s) = v.as_str() {
+                            *v = Value::String(redact_sensitive_text(s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn enforce_hitl_decision(
     decision: Decision,
     approved: bool,
     cdp: &Arc<crate::cdp::CdpClient>,
     sid: Option<&str>,
+    target_backend_node_id: Option<i64>,
+    device_scale_factor: f64,
 ) -> Result<Option<Value>, BrowserServiceError> {
     match decision {
         Decision::RequireHumanTakeover { reason, detail } => Ok(Some(json!({
@@ -2742,14 +2901,20 @@ async fn enforce_hitl_decision(
             matched_rule,
             target_rect,
         } if !approved => {
+            let live_rect = if let Some(bnid) = target_backend_node_id {
+                let _ = cdp.dom_scroll_into_view_if_needed(bnid, sid).await;
+                query_element_rect(cdp, bnid, sid).await.or(target_rect)
+            } else {
+                target_rect
+            };
             let raw_b64 = cdp
                 .page_capture_screenshot("jpeg", Some(75), None, sid)
                 .await?;
             let raw_bytes = BASE64
                 .decode(raw_b64.as_bytes())
                 .map_err(|e| BrowserServiceError::InvalidParams(e.to_string()))?;
-            let annotated = if let Some(rect) = target_rect {
-                annotate_red_box_jpeg(&raw_bytes, rect, 1.0)?
+            let annotated = if let Some(rect) = live_rect {
+                annotate_red_box_jpeg(&raw_bytes, rect, device_scale_factor)?
             } else {
                 raw_bytes
             };
@@ -2757,7 +2922,7 @@ async fn enforce_hitl_decision(
                 "status": "require_hitl",
                 "summary": summary,
                 "matchedRule": matched_rule,
-                "targetRect": target_rect,
+                "targetRect": live_rect,
                 "annotatedScreenshotBase64": BASE64.encode(annotated),
             })))
         }
@@ -3243,14 +3408,17 @@ async fn capture_page_mutation_probe(
                     var cls=(typeof this.className==='string')?this.className.slice(0,120):'';\
                     return 'v='+v+'|chk='+chk+'|ap='+ap+'|ac='+ac+'|ax='+ax+'|cls='+cls;\
                 }";
-                if let Ok(r) = cdp
+                let eval_res = cdp
                     .send_with_session(
                         "Runtime.callFunctionOn",
                         json!({ "objectId": oid, "functionDeclaration": fn_decl, "returnByValue": true }),
                         sid,
                     )
-                    .await
-                {
+                    .await;
+                let _ = cdp
+                    .send_with_session("Runtime.releaseObject", json!({ "objectId": oid }), sid)
+                    .await;
+                if let Ok(r) = eval_res {
                     if let Some(sig) = r.get("result").and_then(|x| x.get("value")).and_then(Value::as_str) {
                         probe.target_sig = sig.to_string();
                     }
@@ -3294,16 +3462,39 @@ async fn check_center_occlusion(
         .and_then(Value::as_str)?;
     let fn_decl = format!(
         "function() {{\
-            var hit = document.elementFromPoint({cx}, {cy});\
+            function containsPiercing(anc, node) {{\
+                var cur = node, guard = 0;\
+                while (cur && guard < 64) {{\
+                    if (cur === anc) return true;\
+                    cur = cur.parentNode || cur.host || null;\
+                    guard++;\
+                }}\
+                return false;\
+            }}\
+            var doc = this.ownerDocument || document;\
+            var px = {cx}, py = {cy};\
+            if (doc !== document && doc.defaultView && doc.defaultView.frameElement) {{\
+                var fr = doc.defaultView.frameElement.getBoundingClientRect();\
+                px = px - fr.left;\
+                py = py - fr.top;\
+            }}\
+            var hit = doc.elementFromPoint(px, py);\
+            var depth = 0;\
+            while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && depth < 16) {{\
+                var inner = hit.shadowRoot.elementFromPoint(px, py);\
+                if (!inner || inner === hit) break;\
+                hit = inner;\
+                depth++;\
+            }}\
             if (!hit) return 'offscreen_or_none';\
-            if (hit === this || this.contains(hit) || hit.contains(this)) return '';\
+            if (hit === this || containsPiercing(this, hit) || containsPiercing(hit, this)) return '';\
             var cls = (typeof hit.className === 'string' && hit.className.trim()) ? '.' + hit.className.trim().split(/\\s+/).slice(0,2).join('.') : '';\
             var id = hit.id ? '#' + hit.id : '';\
             var role = hit.getAttribute && hit.getAttribute('role') ? '[role=' + hit.getAttribute('role') + ']' : '';\
             return (hit.tagName || 'el').toLowerCase() + id + cls + role;\
         }}"
     );
-    let eval = cdp
+    let eval_res = cdp
         .send_with_session(
             "Runtime.callFunctionOn",
             json!({
@@ -3313,8 +3504,15 @@ async fn check_center_occlusion(
             }),
             sid,
         )
-        .await
-        .ok()?;
+        .await;
+    let _ = cdp
+        .send_with_session(
+            "Runtime.releaseObject",
+            json!({ "objectId": object_id }),
+            sid,
+        )
+        .await;
+    let eval = eval_res.ok()?;
     let desc = eval
         .get("result")
         .and_then(|r| r.get("value"))
@@ -3815,5 +4013,97 @@ mod live_tests {
             ..pre.clone()
         };
         assert_eq!(diff_mutation_probes(&pre, &navigated), (true, true, false));
+    }
+
+    #[test]
+    fn dom_query_redacts_password_card_otp_and_inline_card_numbers() {
+        let mut payload = json!({
+            "url": "https://shop.example.com/checkout",
+            "count": 5,
+            "returned": 5,
+            "elements": [
+                {
+                    "index": 0,
+                    "tag": "input",
+                    "id": "pwd",
+                    "input_type": "password",
+                    "autocomplete": "current-password",
+                    "text": "hunter2_secret",
+                    "aria": {
+                        "aria-label": "Password",
+                        "aria-valuetext": "hunter2_secret"
+                    }
+                },
+                {
+                    "index": 1,
+                    "tag": "input",
+                    "id": "cc",
+                    "input_type": "text",
+                    "autocomplete": "cc-number",
+                    "text": "4532 1234 5678 9010",
+                    "aria": {
+                        "aria-valuetext": "4532 1234 5678 9010"
+                    }
+                },
+                {
+                    "index": 2,
+                    "tag": "input",
+                    "id": "otp",
+                    "input_type": "text",
+                    "autocomplete": "one-time-code",
+                    "text": "839201",
+                    "aria": {
+                        "aria-label": "Verification code",
+                        "aria-valuetext": "839201"
+                    }
+                },
+                {
+                    "index": 3,
+                    "tag": "div",
+                    "id": "summary",
+                    "text": "Saved card 4532-1234-5678-9010 ending 9010",
+                    "aria": {
+                        "aria-description": "Card 4111 1111 1111 1111"
+                    }
+                },
+                {
+                    "index": 4,
+                    "tag": "button",
+                    "id": "next",
+                    "text": "Continue",
+                    "aria": {
+                        "aria-label": "Continue"
+                    }
+                }
+            ]
+        });
+
+        redact_dom_query_result(&mut payload);
+
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("hunter2_secret"));
+        assert!(!serialized.contains("4532"));
+        assert!(!serialized.contains("839201"));
+        assert!(!serialized.contains("4111"));
+
+        let elems = payload["elements"].as_array().unwrap();
+        for elem in elems.iter().take(3) {
+            assert_eq!(elem["sensitive"], json!(true));
+            assert_eq!(elem["text"], json!("[REDACTED]"));
+            assert_eq!(elem["aria"]["aria-valuetext"], json!("[REDACTED]"));
+        }
+        assert!(elems[3]["text"].as_str().unwrap().contains("[REDACTED_CARD]"));
+        assert!(elems[3]["aria"]["aria-description"]
+            .as_str()
+            .unwrap()
+            .contains("[REDACTED_CARD]"));
+        assert_eq!(elems[4]["text"], json!("Continue"));
+        assert_eq!(elems[4]["aria"]["aria-label"], json!("Continue"));
+    }
+
+    #[test]
+    fn session_device_scale_factor_matches_mobile_and_desktop_viewports() {
+        assert_eq!(session_device_scale_factor(true), 2.0);
+        assert_eq!(session_device_scale_factor(false), 1.0);
     }
 }

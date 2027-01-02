@@ -1,6 +1,6 @@
 [package]
 name = "kira-cdp"
-version = "0.2.0-rc.3"
+version = "0.2.0-rc.4"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Apdelrahman1911 <104788132+Apdelrahman1911@users.noreply.github.com>"]

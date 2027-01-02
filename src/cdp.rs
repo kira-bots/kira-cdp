@@ -213,6 +213,7 @@ impl CdpClient {
         let fetch_tx: FetchEventSlot = Arc::new(std::sync::Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
 
+        let pending_writer = Arc::clone(&pending);
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
         let fetch_reader = Arc::clone(&fetch_tx);
@@ -233,6 +234,7 @@ impl CdpClient {
                 }
             }
             closed_writer.store(true, Ordering::Release);
+            fail_all_pending(&pending_writer).await;
         });
 
         let reader_task = tokio::spawn(async move {
@@ -264,6 +266,9 @@ impl CdpClient {
                                     .await;
                                 }
                             }
+                        }
+                        if buf.is_empty() && buf.capacity() > 512 * 1024 {
+                            buf.shrink_to(64 * 1024);
                         }
                         scan_offset = buf.len();
                     }
@@ -297,11 +302,13 @@ impl CdpClient {
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
 
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(256);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(32);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel::<CdpEvent>(512);
         let fetch_tx: FetchEventSlot = Arc::new(std::sync::Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
 
+        let pending_writer = Arc::clone(&pending);
         let pending_reader = Arc::clone(&pending);
         let events_reader = events_tx.clone();
         let fetch_reader = Arc::clone(&fetch_tx);
@@ -309,12 +316,32 @@ impl CdpClient {
         let closed_reader = Arc::clone(&closed);
 
         let writer_task = tokio::spawn(async move {
-            while let Some(msg) = outbound_rx.recv().await {
-                if ws_sink.send(Message::Text(msg.into())).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    ctrl = ctrl_rx.recv() => {
+                        match ctrl {
+                            Some(frame) => {
+                                if ws_sink.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    outbound = outbound_rx.recv() => {
+                        match outbound {
+                            Some(msg) => {
+                                if ws_sink.send(Message::Text(msg.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
             closed_writer.store(true, Ordering::Release);
+            fail_all_pending(&pending_writer).await;
         });
 
         let reader_task = tokio::spawn(async move {
@@ -328,6 +355,9 @@ impl CdpClient {
                             &fetch_reader,
                         )
                         .await;
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = ctrl_tx.try_send(Message::Pong(payload));
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
                     _ => {}
@@ -392,6 +422,9 @@ impl CdpClient {
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().await;
+            if self.is_closed() {
+                return Err(CdpError::Closed);
+            }
             map.insert(id, tx);
         }
 
@@ -779,9 +812,12 @@ impl CdpClient {
             return Err(err);
         }
 
-        let client = Arc::clone(self);
+        let client_weak = Arc::downgrade(self);
         let guard_task = tokio::spawn(async move {
             while let Some(evt) = rx.recv().await {
+                let Some(client_strong) = client_weak.upgrade() else {
+                    break;
+                };
                 let Some(request_id) = evt
                     .params
                     .get("requestId")
@@ -798,10 +834,9 @@ impl CdpClient {
                     .unwrap_or("")
                     .to_string();
                 let sid = evt.session_id.or_else(|| session_id.clone());
-                let client_clone = Arc::clone(&client);
                 tokio::spawn(async move {
                     if is_fetch_request_scheme_allowed(&url) {
-                        let _ = client_clone
+                        let _ = client_strong
                             .send_with_session(
                                 "Fetch.continueRequest",
                                 json!({ "requestId": request_id }),
@@ -810,7 +845,7 @@ impl CdpClient {
                             .await;
                     } else {
                         warn!("Fetch scheme guard blocked request: {url}");
-                        let _ = client_clone
+                        let _ = client_strong
                             .send_with_session(
                                 "Fetch.failRequest",
                                 json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
@@ -837,6 +872,7 @@ impl CdpClient {
     }
 
     pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
         {
             let mut slot = self.fetch_tx.lock().unwrap_or_else(|e| e.into_inner());
             *slot = None;
@@ -844,6 +880,22 @@ impl CdpClient {
         let mut tasks = self.tasks.lock().await;
         for handle in tasks.drain(..) {
             handle.abort();
+        }
+        drop(tasks);
+        fail_all_pending(&self.pending).await;
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.fetch_tx.lock() {
+            *slot = None;
+        }
+        if let Ok(mut tasks) = self.tasks.try_lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
         }
     }
 }
@@ -1057,5 +1109,88 @@ mod tests {
         client.fetch_enable_scheme_guard(None).await.unwrap();
         server.await.unwrap();
         client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ws_client_replies_to_ping_with_pong_breaks_arc_cycle_and_fails_pending_on_shutdown() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            // 1. Send WS Ping and wait for both the matching Pong and Fetch.enable in any order.
+            ws.send(Message::Ping(b"keepalive".to_vec().into()))
+                .await
+                .unwrap();
+            let mut got_pong = false;
+            let mut got_fetch_enable = false;
+            while !(got_pong && got_fetch_enable) {
+                let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .expect("timed out waiting for WS Pong and Fetch.enable")
+                    .unwrap()
+                    .unwrap();
+                match msg {
+                    Message::Pong(payload) => {
+                        assert_eq!(payload.as_ref(), b"keepalive");
+                        got_pong = true;
+                    }
+                    Message::Text(txt) => {
+                        let req: Value = serde_json::from_str(txt.as_str()).unwrap();
+                        assert_eq!(req["method"], "Fetch.enable");
+                        let id = req["id"].as_u64().unwrap();
+                        ws.send(Message::Text(json!({"id": id, "result": {}}).to_string().into()))
+                            .await
+                            .unwrap();
+                        got_fetch_enable = true;
+                    }
+                    other => panic!("unexpected WS message: {other:?}"),
+                }
+            }
+
+            // 2. Read the next command (skipping any duplicate Pong) and intentionally never reply
+            //    so client.shutdown() must fail the pending command immediately.
+            while let Ok(Some(Ok(Message::Pong(_)))) =
+                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            {}
+        });
+
+        let client = CdpClient::connect_ws(&format!("ws://{addr}")).await.unwrap();
+        client.fetch_enable_scheme_guard(None).await.unwrap();
+
+        // guard_task must hold Weak<CdpClient>, never a strong Arc cycle.
+        assert_eq!(
+            Arc::strong_count(&client),
+            1,
+            "guard_task must not retain a strong Arc<CdpClient> cycle"
+        );
+
+        // Spawn an in-flight command whose server never replies, then call shutdown() immediately.
+        let client_for_call = Arc::clone(&client);
+        let inflight = tokio::spawn(async move {
+            client_for_call
+                .send("Page.getNavigationHistory", json!({}))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.shutdown().await;
+
+        let res = tokio::time::timeout(Duration::from_secs(2), inflight)
+            .await
+            .expect("shutdown must wake pending commands immediately")
+            .unwrap();
+        assert!(matches!(res, Err(CdpError::Closed)));
+        assert!(client.is_closed());
+
+        let weak = Arc::downgrade(&client);
+        drop(client);
+        assert!(
+            weak.upgrade().is_none(),
+            "CdpClient must drop cleanly with zero lingering strong references"
+        );
+
+        server.await.unwrap();
     }
 }

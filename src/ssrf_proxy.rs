@@ -380,8 +380,76 @@ impl Default for SsrfPolicy {
     }
 }
 
-/// Validates an optional user-configured outbound proxy URL (`http://` or `socks5://`).
+fn is_blocked_upstream_proxy_ip(ip: IpAddr) -> Option<AddressClass> {
+    // Explicitly block cloud metadata endpoints outside link-local 169.254.0.0/16:
+    // - AWS IPv6 IMDS: fd00:ec2::254
+    // - Alibaba Cloud IMDS: 100.100.100.200
+    if ip == IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254))
+        || ip == IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))
+    {
+        return Some(AddressClass::LinkLocal);
+    }
+    let class = classify_ip(ip);
+    match class {
+        AddressClass::LinkLocal
+        | AddressClass::Unspecified
+        | AddressClass::Multicast
+        | AddressClass::Broadcast
+        | AddressClass::Ipv4Mapped
+        | AddressClass::Nat64
+        | AddressClass::SixToFour
+        | AddressClass::Reserved => Some(class),
+        AddressClass::Public
+        | AddressClass::Loopback
+        | AddressClass::Private
+        | AddressClass::SharedCgnat
+        | AddressClass::UniqueLocal
+        | AddressClass::Documentation
+        | AddressClass::Benchmarking => None,
+    }
+}
+
+fn blocked_upstream_proxy_host(canonical: &str) -> Option<&'static str> {
+    if canonical.is_empty()
+        || canonical
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Some("invalid proxy host");
+    }
+    if canonical == "metadata"
+        || canonical == "metadata.google.internal"
+        || canonical.ends_with(".metadata.google.internal")
+        || canonical == "metadata.goog"
+        || canonical.ends_with(".metadata.goog")
+        || canonical == "instance-data"
+        || canonical.ends_with(".instance-data")
+    {
+        return Some("cloud metadata host");
+    }
+    let labels: Vec<&str> = canonical.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return Some("malformed proxy host label");
+    }
+    if labels.len() > 1 && labels.iter().all(|l| is_numeric_obfuscated_label(l)) {
+        return Some("non-canonical numeric proxy host");
+    }
+    None
+}
+
+/// Validates an optional user-configured outbound proxy URL (`http://` or `socks5://`)
+/// against default blocked ports (`0`, `7433`, `9222`), link-local/metadata IPs, and metadata hosts.
 pub fn validate_upstream_proxy_url(raw: &str) -> Result<Url, String> {
+    let default_policy = SsrfPolicy::default();
+    validate_upstream_proxy_url_with_blocked_ports(raw, &default_policy.blocked_ports)
+}
+
+/// Validates an upstream proxy URL against an explicit `blocked_ports` set (daemon/CDP ports
+/// plus any active local SSRF proxy listener port) and rejects link-local/metadata destinations.
+pub fn validate_upstream_proxy_url_with_blocked_ports(
+    raw: &str,
+    blocked_ports: &HashSet<u16>,
+) -> Result<Url, String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid proxy URL: {e}"))?;
     match parsed.scheme() {
@@ -392,11 +460,24 @@ pub fn validate_upstream_proxy_url(raw: &str) -> Result<Url, String> {
             ))
         }
     }
-    if parsed.host_str().is_none() {
-        return Err("proxy URL missing host".into());
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "proxy URL missing host".to_string())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "proxy URL missing port".to_string())?;
+    if port == 0 || blocked_ports.contains(&port) {
+        return Err(format!("upstream proxy port {port} is blocked"));
     }
-    if parsed.port_or_known_default().is_none() {
-        return Err("proxy URL missing port".into());
+    let host = canonical_host(raw_host);
+    if let Some(ip) = parse_strict_ip(&host) {
+        if let Some(class) = is_blocked_upstream_proxy_ip(ip) {
+            return Err(format!(
+                "upstream proxy address {host} is blocked ({class:?})"
+            ));
+        }
+    } else if let Some(reason) = blocked_upstream_proxy_host(&host) {
+        return Err(format!("upstream proxy host '{host}' is blocked ({reason})"));
     }
     Ok(parsed)
 }
@@ -499,6 +580,72 @@ impl SsrfGuard {
             port,
             pinned_addrs,
         })
+    }
+
+    /// Validates and resolves an upstream proxy URL once, rejecting `policy.blocked_ports`
+    /// (including daemon/CDP ports and the proxy server's own port), cloud metadata hostnames,
+    /// and link-local/metadata/reserved IP addresses.
+    pub async fn resolve_upstream_proxy(
+        &self,
+        raw_proxy: &str,
+    ) -> Result<(Url, Vec<SocketAddr>), SsrfError> {
+        let parsed = Url::parse(raw_proxy.trim())
+            .map_err(|e| SsrfError::InvalidAuthority(format!("invalid proxy URL: {e}")))?;
+        match parsed.scheme() {
+            "http" | "socks5" | "socks5h" => {}
+            other => return Err(SsrfError::UnsupportedScheme(other.to_string())),
+        }
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| SsrfError::InvalidAuthority("proxy URL missing host".into()))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| SsrfError::InvalidAuthority("proxy URL missing port".into()))?;
+        let host = canonical_host(raw_host);
+        if port == 0 || self.policy.blocked_ports.contains(&port) {
+            return Err(SsrfError::BlockedPort { host, port });
+        }
+
+        let ips = if let Some(ip) = parse_strict_ip(&host) {
+            vec![ip]
+        } else {
+            if let Some(reason) = blocked_upstream_proxy_host(&host) {
+                return Err(SsrfError::BlockedHostName {
+                    host,
+                    reason: reason.to_string(),
+                });
+            }
+            self.resolver
+                .resolve(&host)
+                .await
+                .map_err(|detail| SsrfError::ResolutionFailed {
+                    host: host.clone(),
+                    detail,
+                })?
+        };
+
+        if ips.is_empty() {
+            return Err(SsrfError::ResolutionFailed {
+                host,
+                detail: "empty DNS result".to_string(),
+            });
+        }
+
+        for &ip in &ips {
+            if let Some(class) = is_blocked_upstream_proxy_ip(ip) {
+                return Err(SsrfError::NonPublicAddress { host, class });
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut pinned_addrs = Vec::with_capacity(ips.len());
+        for ip in ips {
+            if seen.insert(ip) {
+                pinned_addrs.push(SocketAddr::new(ip, port));
+            }
+        }
+
+        Ok((parsed, pinned_addrs))
     }
 }
 
@@ -650,7 +797,14 @@ async fn handle_connect(req: Request<Incoming>, guard: Arc<SsrfGuard>) -> Respon
 
     // Connect either through the explicitly configured outbound proxy (after SSRF validation!)
     // or directly to validated pinned SocketAddr(s) — zero second DNS lookup.
-    let upstream = match connect_target(&pinned, guard.policy().upstream_proxy.as_deref()).await {
+    let upstream_proxy = match resolve_configured_upstream_proxy(&guard).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            debug!("SSRF upstream proxy blocked for CONNECT {host}:{port}: {err}");
+            return forbidden_response(&err);
+        }
+    };
+    let upstream = match connect_target(&pinned, upstream_proxy.as_ref()).await {
         Ok(s) => s,
         Err(err) => return bad_gateway_response(format!("upstream connect failed: {err}")),
     };
@@ -701,7 +855,14 @@ async fn handle_plain_http(mut req: Request<Incoming>, guard: Arc<SsrfGuard>) ->
         }
     };
 
-    let upstream = match connect_target(&pinned, guard.policy().upstream_proxy.as_deref()).await {
+    let upstream_proxy = match resolve_configured_upstream_proxy(&guard).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            debug!("SSRF upstream proxy blocked for HTTP {host}:{port}: {err}");
+            return forbidden_response(&err);
+        }
+    };
+    let upstream = match connect_target(&pinned, upstream_proxy.as_ref()).await {
         Ok(s) => s,
         Err(err) => return bad_gateway_response(format!("upstream connect failed: {err}")),
     };
@@ -809,14 +970,29 @@ fn format_pinned_authority(addr: SocketAddr) -> String {
     }
 }
 
+async fn resolve_configured_upstream_proxy(
+    guard: &SsrfGuard,
+) -> Result<Option<(Url, Vec<SocketAddr>)>, SsrfError> {
+    match guard
+        .policy()
+        .upstream_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_proxy) => guard.resolve_upstream_proxy(raw_proxy).await.map(Some),
+        None => Ok(None),
+    }
+}
+
 async fn connect_target(
     pinned: &PinnedTarget,
-    upstream_proxy: Option<&str>,
+    upstream_proxy: Option<&(Url, Vec<SocketAddr>)>,
 ) -> std::io::Result<TcpStream> {
-    if let Some(raw_proxy) = upstream_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some((proxy_url, proxy_addrs)) = upstream_proxy {
         let mut last_err = None;
         for &addr in &pinned.pinned_addrs {
-            match connect_via_upstream_proxy(raw_proxy, addr).await {
+            match connect_via_upstream_proxy(proxy_url, proxy_addrs, addr).await {
                 Ok(stream) => return Ok(stream),
                 Err(err) => last_err = Some(err),
             }
@@ -829,19 +1005,11 @@ async fn connect_target(
 }
 
 async fn connect_via_upstream_proxy(
-    raw_proxy: &str,
+    parsed: &Url,
+    proxy_addrs: &[SocketAddr],
     target_addr: SocketAddr,
 ) -> std::io::Result<TcpStream> {
-    let parsed = validate_upstream_proxy_url(raw_proxy)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let proxy_host = parsed.host_str().unwrap_or_default().to_string();
-    let proxy_port = parsed.port_or_known_default().unwrap_or(8080);
-    let mut stream = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        TcpStream::connect((proxy_host.as_str(), proxy_port)),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream proxy connect timed out"))??;
+    let mut stream = connect_pinned(proxy_addrs).await?;
 
     let handshake = async {
         match parsed.scheme() {
@@ -1355,5 +1523,111 @@ mod tests {
         assert!(validate_upstream_proxy_url("socks5h://user:pass@proxy.example.com:1080").is_ok());
         assert!(validate_upstream_proxy_url("ftp://proxy.example.com:21").is_err());
         assert!(validate_upstream_proxy_url("not-a-url").is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_proxy_blocks_daemon_cdp_self_ports_and_metadata_ips() {
+        // Blocked daemon (7433), CDP (9222), port 0, and link-local/metadata destinations.
+        for bad in [
+            "http://127.0.0.1:7433",
+            "http://127.0.0.1:9222",
+            "socks5://proxy.example.com:7433",
+            "socks5://proxy.example.com:9222",
+            "http://proxy.example.com:0",
+            "http://169.254.169.254:80",
+            "http://169.254.169.254",
+            "http://169.254.170.2:80",
+            "http://[fe80::1]:8080",
+            "http://[fd00:ec2::254]:80",
+            "http://[::ffff:169.254.169.254]:80",
+            "http://100.100.100.200:80",
+            "http://0.0.0.0:8080",
+            "http://metadata.google.internal:80",
+        ] {
+            assert!(
+                validate_upstream_proxy_url(bad).is_err(),
+                "upstream proxy URL '{bad}' must be rejected"
+            );
+        }
+
+        // Explicit proxy self-port in blocked_ports must be rejected.
+        let mut custom_blocked = SsrfPolicy::default().blocked_ports;
+        custom_blocked.insert(45678);
+        assert!(validate_upstream_proxy_url_with_blocked_ports(
+            "http://127.0.0.1:45678",
+            &custom_blocked
+        )
+        .is_err());
+
+        // DNS-resolved metadata/link-local upstream proxy hosts and self-port are blocked by SsrfGuard.
+        let resolver = Arc::new(MapResolver::new(vec![
+            ("evil-meta.example.com", vec!["169.254.169.254"]),
+            ("evil-v6ll.example.com", vec!["fe80::1"]),
+            ("good-proxy.example.com", vec!["93.184.215.14"]),
+            ("allowed.test", vec!["127.0.0.1"]),
+        ]));
+        let mut policy = SsrfPolicy::default();
+        policy.blocked_ports.insert(41234);
+        let guard = SsrfGuard::new(resolver.clone(), policy);
+
+        assert!(matches!(
+            guard
+                .resolve_upstream_proxy("http://evil-meta.example.com:8080")
+                .await,
+            Err(SsrfError::NonPublicAddress {
+                class: AddressClass::LinkLocal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            guard
+                .resolve_upstream_proxy("http://evil-v6ll.example.com:8080")
+                .await,
+            Err(SsrfError::NonPublicAddress {
+                class: AddressClass::LinkLocal,
+                ..
+            })
+        ));
+        assert!(matches!(
+            guard
+                .resolve_upstream_proxy("http://127.0.0.1:41234")
+                .await,
+            Err(SsrfError::BlockedPort { port: 41234, .. })
+        ));
+        let (_, pinned_proxy) = guard
+            .resolve_upstream_proxy("http://good-proxy.example.com:8080")
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned_proxy,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14)),
+                8080
+            )]
+        );
+
+        // Live proxy server refuses CONNECT with 403 when configured upstream_proxy points to metadata IP.
+        let mut live_policy = SsrfPolicy::default();
+        live_policy
+            .allowed_local_hosts
+            .insert("allowed.test".to_string());
+        live_policy.upstream_proxy = Some("http://169.254.169.254:80".to_string());
+        let proxy = SsrfProxyServer::start(resolver, live_policy).await.unwrap();
+        {
+            let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+            client
+                .write_all(b"CONNECT allowed.test:443 HTTP/1.1\r\nHost: allowed.test:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = vec![0u8; 512];
+            let n = client.read(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp[..n]);
+            assert!(
+                text.starts_with("HTTP/1.1 403"),
+                "metadata upstream proxy must be blocked with 403, got: {text}"
+            );
+            assert!(text.to_ascii_lowercase().contains("x-kira-ssrf-blocked: 1"));
+        }
+        proxy.shutdown().await;
     }
 }

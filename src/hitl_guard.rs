@@ -312,7 +312,7 @@ fn percent_decode_lossy(input: &str) -> String {
 fn contains_word_token(haystack: &str, needle: &str) -> bool {
     haystack
         .split(|c: char| !c.is_alphanumeric())
-        .any(|tok| tok == needle)
+        .any(|tok| tok == needle || tok.strip_prefix("ال") == Some(needle))
 }
 
 /// Returns the matched EN/AR irreversible verb/phrase if the label indicates an irreversible action.
@@ -813,6 +813,69 @@ mod tests {
         assert!(
             inner_px[0] > 230 && inner_px[1] > 230 && inner_px[2] > 230,
             "expected white interior pixel, got {inner_px:?}"
+        );
+    }
+
+    #[test]
+    fn arabic_definite_article_al_prefixed_verbs_trigger_hitl() {
+        for label in [
+            "الشراء",
+            "الدفع",
+            "الحذف",
+            "النشر",
+            "الإرسال",
+            "التأكيد",
+            "الموافقة",
+            "متابعة الدفع الآن",
+            "تأكيد الحذف النهائي",
+        ] {
+            let dec = classify_action(&sample_click("https://example.com/app", label));
+            assert!(
+                matches!(dec, Decision::RequireHitl { .. }),
+                "expected RequireHitl for Arabic Al-prefixed label '{label}', got {dec:?}"
+            );
+        }
+
+        for benign in ["التالي", "الصفحة الرئيسية", "البحث"] {
+            let dec = classify_action(&sample_click("https://example.com/app", benign));
+            assert_eq!(
+                dec,
+                Decision::Allow,
+                "benign Arabic label '{benign}' must not falsely trigger HITL"
+            );
+        }
+    }
+
+    #[test]
+    fn red_box_jpeg_annotator_scales_coordinates_for_mobile_dsf() {
+        let img = RgbImage::from_pixel(400, 240, Rgb([250, 250, 250]));
+        let mut raw_jpeg = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut raw_jpeg, 95)
+            .encode_image(&img)
+            .unwrap();
+
+        let rect = Rect {
+            x: 40.0,
+            y: 30.0,
+            width: 80.0,
+            height: 40.0,
+        };
+        let annotated_bytes = annotate_red_box_jpeg(&raw_jpeg.into_inner(), rect, 2.0).unwrap();
+        let decoded = image::load_from_memory_with_format(&annotated_bytes, ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+
+        // At 2x dsf, box spans x=80..240, y=60..140; top border pixel (120, 61) must be red.
+        let scaled_border_px = decoded.get_pixel(120, 61);
+        assert!(
+            scaled_border_px[0] > 180 && scaled_border_px[1] < 90 && scaled_border_px[2] < 90,
+            "expected red 2x border pixel, got {scaled_border_px:?}"
+        );
+        // Unscaled 1x border coordinate (60, 31) must remain white.
+        let unscaled_px = decoded.get_pixel(60, 31);
+        assert!(
+            unscaled_px[0] > 230 && unscaled_px[1] > 230 && unscaled_px[2] > 230,
+            "expected unscaled coordinate to remain white, got {unscaled_px:?}"
         );
     }
 }
